@@ -3,4 +3,18 @@ name = "minductor-daemon"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "minductord"
+path = "src/main.rs"
+
 [dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+minductor-protocol = { path = "../protocol" }
+minductor-render = { path = "../render" }
+minductor-client = { path = "../client" }

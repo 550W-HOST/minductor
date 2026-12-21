@@ -250,8 +250,14 @@ public final class GameBridge {
             if (runtime != null && !runtime.isEmpty()) {
                 path = Paths.get(runtime, "minductor", "bridge.json");
             } else {
-                String user = System.getProperty("user.name", "user").replaceAll("[^A-Za-z0-9_.-]", "_");
-                path = Paths.get(System.getProperty("java.io.tmpdir", "/tmp"), "minductor-" + user, "bridge.json");
+                String stateHome = System.getenv("XDG_STATE_HOME");
+                Path stateDir;
+                if (stateHome != null && !stateHome.isEmpty()) {
+                    stateDir = Paths.get(stateHome, "minductor");
+                } else {
+                    stateDir = Paths.get(System.getProperty("user.home", "."), ".local", "state", "minductor");
+                }
+                path = stateDir.resolve("bridge.json");
             }
         }
         Path parent = path.toAbsolutePath().getParent();

@@ -3,4 +3,19 @@ name = "minductor-cli"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "minductor"
+path = "src/main.rs"
+
 [dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+libc = "0.2"
+tokio.workspace = true
+serde_json.workspace = true
+minductor-client = { path = "../client" }
+minductor-daemon = { path = "../daemon" }
+minductor-mcp = { path = "../mcp" }
+minductor-protocol = { path = "../protocol" }

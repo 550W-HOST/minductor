@@ -8,22 +8,23 @@ use std::path::PathBuf;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MINDUCTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Runtime directory shared by the mod, daemon and CLI.
-/// Matches the Java mod's default discovery logic on Unix systems.
+/// Runtime state directory shared by the mod, daemon and CLI.
+/// Follows XDG conventions and matches the Java mod's discovery logic:
+/// `$XDG_RUNTIME_DIR/minductor`, else `$XDG_STATE_HOME/minductor`,
+/// else `~/.local/state/minductor`. Never falls back to a temporary directory.
 pub fn runtime_dir() -> PathBuf {
     if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
         if !dir.is_empty() {
             return PathBuf::from(dir).join("minductor");
         }
     }
-    let user = env::var("USER")
-        .or_else(|_| env::var("LOGNAME"))
-        .unwrap_or_else(|_| "user".to_string());
-    let sanitized: String = user
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
-        .collect();
-    env::temp_dir().join(format!("minductor-{sanitized}"))
+    if let Ok(dir) = env::var("XDG_STATE_HOME") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("minductor");
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".local").join("state").join("minductor")
 }
 
 pub fn default_bridge_discovery() -> PathBuf {

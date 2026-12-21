@@ -1,0 +1,284 @@
+# Minductor 设计文档
+
+本文档描述 Minductor MVP 的分层协议、工具模型、过滤语义、事件与操作模型、渲染、MCP 适配以及安全与演进路线。实现细节以源码为准：
+
+- 游戏内桥接：`mod/src/minductor/{GameBridge,BridgeServer}.java`
+- 共享类型与发现：`crates/protocol/src/lib.rs`
+- 客户端与自动拉起：`crates/client/src/lib.rs`
+- daemon：`crates/daemon/src/lib.rs`
+- 渲染：`crates/render/src/lib.rs`
+- CLI / MCP：`crates/cli/src/main.rs`、`crates/mcp/src/lib.rs`
+
+## 1. 总体分层
+
+```
+MCP clients / CLI
+      │  (HTTP loopback + bearer, JSON / NDJSON)
+      ▼
+minductord (tool registry + rendering + proxy)
+      │  (HTTP loopback + bearer, JSON / NDJSON)
+      ▼
+Mindustry mod (game thread dispatcher + HTTP bridge)
+```
+
+每层职责：
+
+1. **mod（Java）**：唯一能安全访问游戏状态的地方。所有查询与写动作都被投递到游戏线程（`GameBridge.call`），HTTP 线程只负责鉴权、解析、等待结果与流式输出。维护事件环形缓冲、操作表、discovery 文件。
+2. **daemon（Rust）**：面向 agent 的高层能力层。维护 canonical 工具注册表、关键词搜索、profile/include/exclude 权限过滤、参数校验与工具结果包装、`view.render_map` 渲染、`/v1/events` 与 `/v1/stream` 代理。daemon 不持久化游戏状态，可随时重启。
+3. **client（Rust）**：访问 mod 与 daemon 的强类型 HTTP 客户端，包含 `ensure_daemon` 自动拉起逻辑。
+4. **CLI / MCP**：两种消费入口。CLI 面向人类/脚本，MCP 面向 agent 上下文。
+
+## 2. Discovery 与认证
+
+### 2.1 运行时目录与 discovery
+
+协议实现遵循环境变量优先：
+
+- mod：`MINDUCTOR_DISCOVERY`，否则 `$XDG_RUNTIME_DIR/minductor/bridge.json`，否则 `$XDG_STATE_HOME/minductor/bridge.json` 或 `~/.local/state/minductor/bridge.json`（不再回退 `/tmp`）。
+- daemon：`MINDUCTOR_DAEMON_DISCOVERY`，否则 runtime 目录 `daemon.json`。
+- `runtime_dir()` 依次使用 `XDG_RUNTIME_DIR/minductor`、`XDG_STATE_HOME/minductor`、`~/.local/state/minductor`。
+- 开发期脚本通过 `scripts/dev-env.sh` 把 discovery/log 指到项目内 `.minductor/run` 与 `.minductor/logs`，约定见 `docs/DEVELOPMENT.md`。
+
+discovery 文件内容（camelCase JSON）：
+
+- `bridge.json`：`protocolVersion, modVersion, sessionId, token, host, httpPort, pid, mode, startedAt`
+- `daemon.json`：`protocolVersion, version, pid, host, httpPort, token, startedAt`
+
+写入方式：父目录 `0700`，先写同目录临时文件并设置 `0600`，再 `rename` 原子替换；退出时仅当文件仍属于当前进程（pid/token 或 sessionId 匹配）才删除，避免误删后来者。
+
+### 2.2 认证与绑定
+
+所有 `/v1` 端点要求 `Authorization: Bearer <token>`。token 由进程生成（mod 使用 SecureRandom，daemon 优先 `MINDUCTOR_DAEMON_TOKEN` 否则 `/dev/urandom` 32 字节 hex；mod 支持 `MINDUCTOR_TOKEN` 覆盖）。默认仅绑定 `127.0.0.1`，不启用 TLS（loopback 场景）；跨主机部署不在当前安全模型内。
+
+## 3. mod HTTP API
+
+Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","message"}}`。
+
+### 3.1 查询
+
+| 端点 | 说明 |
+| --- | --- |
+| `GET /v1/health` | 协议/mod 版本、sessionId、pid、mode、headless、startedAt、tick、inGame、paused、gameVersion |
+| `GET /v1/capabilities` | protocolVersion、modVersion、headless、actions 列表、endpoints 列表 |
+| `GET /v1/state` | 游戏状态：inGame/paused/gameOver/tick/wave/waveTime/team/map{rules}/counts/core/resources/assistant |
+| `GET /v1/tile?x=&y=` | 单个 tile：x,y,floor,overlay,block,solid,drop?,building? |
+| `GET /v1/area?x=&y=&w=&h=&tiles=&buildings=&units=` | 区域快照：x,y,w,h,mapWidth,mapHeight,tiles[],buildings[],units[]（带 truncated 标志） |
+| `GET /v1/content?type=blocks\|items\|liquids\|units&query=&limit=&offset=` | 内容目录检索，返回 total/offset/limit/count/truncated/items |
+| `GET /v1/content/{type}/{name}` | 内容详情（block 额外含 requirements/尺寸/能力标志等） |
+| `GET /v1/units?team=&limit=&offset=` | 存活单位分页 |
+| `GET /v1/units/{id}` | 单个单位 |
+| `GET /v1/buildings?team=&limit=&offset=` | 建筑分页 |
+| `GET /v1/buildings/{id}` | 单个建筑 |
+
+约束：area 的 `w,h > 0` 且必须在地图内，`w*h <= 32768`（`MAX_AREA_TILES`）；tile 越界返回 404；游戏线程等待超时返回 503 `game_timeout`。
+
+### 3.2 动作
+
+`POST /v1/actions` 接收平铺 JSON `{kind, ...args}`，返回 op JSON。支持的 kind：
+
+- `move_to {x, y, tolerance?, timeoutTicks?}`：坐标为 tile 单位浮点数；会取消先前运行中的 move_to（`superseded`）。
+- `stop`：停止控制器、清除 mining、取消运行中的 move_to/mine。
+- `mine {x, y, untilAmount?, timeoutTicks?}`：整数 tile 坐标，校验可采掘/范围。
+- `build {block, x, y, rotation?, config?, timeoutTicks?}`：校验合法放置、范围、可建造、资源/解锁；创建 BuildPlan。
+- `deconstruct {x, y, timeoutTicks?}`：校验可拆除，定位建筑 origin。
+- `pause` / `resume` / `start_wave`：立即完成。
+
+`GET /v1/actions`、`GET /v1/actions/{id}`、`POST /v1/actions/{id}/cancel` 用于列表、轮询、取消。错误状态码：400 参数类、404 不存在、409/422 游戏规则/状态类、503 游戏线程超时。
+
+### 3.3 事件与流
+
+事件信封固定：
+
+```json
+{"seq": 1, "ts": 1797871688199, "tick": 1200, "type": "world.load", "data": {...}}
+```
+
+`seq` 单调递增，环形缓冲容量 2048（`MAX_EVENTS`），`oldestSeq` 可检测丢失。
+
+- `GET /v1/events?since=&types=&timeoutMs=&max=`（`timeoutMs` clamp 到 30000，`max` clamp 1..500）：
+  - `since < 0`：从当前最新游标开始（只看之后的事件）；
+  - `since >= 0`：从该 seq 之后开始；`gap = oldestSeq > 0 && cursor < oldestSeq-1`；
+  - 可长轮询至 `timeoutMs` 或凑够事件；返回 `latestSeq, oldestSeq, since, gap, count, more, events`。
+- `GET /v1/stream?since=&types=&heartbeatMs=&maxSeconds=`：`application/x-ndjson`，每行一个事件信封；心跳类型 `heartbeat`；游标缺口先发 `stream.gap` 并跳到 `oldestSeq-1`；`maxSeconds=0` 表示无限；客户端断开时 Java 侧写异常即退出。
+- 类型过滤：逗号分隔，支持 `*` 与后缀通配 `op.*`。
+
+事件种类包括：`world.load`、`wave.start`、`block.built`、`block.broken`、`block.destroyed`、`unit.spawn`、`unit.destroy`、`core.change`、`game.over`、`assistant.spawn`、`op.created`、`op.progress`、`op.done`/`op.failed`/`op.cancelled`、`stream.gap`、`heartbeat`。
+
+## 4. Op 模型
+
+写操作采用异步操作记录（最多保留 512 条，`MAX_OPS`）：
+
+```
+{opId, kind, status, progress, createdAt, updatedAt, createdTick,
+ code?, message?, data?}
+```
+
+- 创建时写 `op.created`，进度按 15% 步进触发 `op.progress`（节流），终态触发 `op.<status>`。
+- 状态：`running` / `done` / `failed` / `cancelled`。
+- 超时通过 `timeoutTicks` 控制（0 可禁用），失败时带 `code`（如 `timeout`、`assistant_lost`、`build_dropped`、`target_gone`、`out_of_bounds`）与 `message`。
+- 取消会清理对应的 BuildPlan / mine / controller 状态。
+- 幂等性：写操作不是严格幂等的；agent 应通过 `action.get` 或事件确认终态，避免重复下发 build/deconstruct。
+
+## 5. Daemon API
+
+所有 `/v1` 需要 Bearer token。错误响应统一为：
+
+```json
+{"ok": false, "error": {"code": "...", "category": "input|rule|game|transport|internal|auth", "message": "...", "retryable": false}}
+```
+
+成功工具响应是 `ToolResult`：
+
+```json
+{"ok": true, "text": "简洁摘要", "data": {...}, "image": {"mimeType":"image/png","data":"...","width":640,"height":480}}
+```
+
+`text` 给人类/MCP 模型读，`data` 给程序用，`image` 仅图片类工具使用。
+
+### 5.1 路由
+
+| 路由 | 说明 |
+| --- | --- |
+| `GET /v1/health` | daemon `{pid,version,uptimeSeconds}` 与 mod 探测结果 `{connected,health?,error?,discovery}` |
+| `GET /v1/tools?profile=&include=&exclude=` | 过滤后的工具列表 `{ok,count,profile?,tools:[ToolSpec]}` |
+| `GET /v1/tools/search?q=&category=&limit=&profile=&include=&exclude=` | 不区分大小写关键词搜索，返回按 score 排序的 `ToolSearchHit[]` |
+| `GET /v1/tools/{name}` | 工具详情 `{ok,tool}`；支持下划线转点号回退 |
+| `POST /v1/tools/call` | body `ToolCallRequest{name,args,profile?,include?,exclude?}`，返回 ToolResult 或错误 |
+| `GET /v1/events` | 代理 mod `/v1/events`（透传原始 JSON） |
+| `GET /v1/stream` | 代理 mod `/v1/stream` NDJSON 流（`Body::from_stream`），客户端断开流即 drop |
+
+错误状态映射：
+
+- 400：JSON/参数错误、未知 profile、无效 input；
+- 403 `tool_not_allowed`：profile/include/exclude 过滤拒绝；
+- 404 `tool_not_found`：未知工具；
+- 409/422：mod 返回的游戏状态/规则错误；
+- 503：mod discovery/transport 不可用或 mod 返回 503；
+- 500：内部/渲染失败；501：`view.get_frame` unsupported。
+
+### 5.2 ToolSpec 与搜索
+
+`ToolSpec = {name, category, summary, description, risk(read|write|admin), inputSchema, examples[]}`。
+
+- 名称规范：`<category>.<action>`，全部小写下划线词（如 `world.query_area`、`view.render_map`）。
+- `inputSchema` 是自制 JSON Schema 对象（`type/properties/required/additionalProperties`），供 MCP 客户端与 `api_describe` 使用。
+- 搜索评分对 `name / category / summary / description` 及点号分段匹配：精确/包含、分类命中、摘要命中、描述命中及多 token 覆盖率加权，结果按 score 降序、名称升序稳定排序。
+
+### 5.3 Profiles 与过滤语义
+
+profile 定义允许的分类集合：
+
+- `core` = session, game, events
+- `builder` = core + world, entity, content, action, view
+- `commander` 暂同 builder
+- `logic` = core + world, content, logic, schematic
+- `vision` = core + world, view
+- `full` / `admin` = 全部分类
+
+过滤公式：
+
+```
+allowed(tool) = profile_allows(category)
+             AND (include empty OR any include pattern matches tool)
+             AND NOT any exclude pattern matches tool)
+```
+
+- 未指定 profile = 不限制 profile；指定未知 profile = 400。
+- include/exclude 支持逗号分隔字符串，匹配：精确工具名、分类名、`*`、`前缀.*`。
+- `/v1/tools/call` 携带 `profile/include/exclude` 时独立执行同样过滤，不能通过调用绕过工具列表过滤（403 `tool_not_allowed`）。
+
+### 5.4 工具清单
+
+| 工具 | 分类 | risk | 关键参数/返回 |
+| --- | --- | --- | --- |
+| `session.ping` | session | read | daemon pid/version |
+| `game.get_state` | game | read | mod `/v1/state` |
+| `game.pause` / `game.resume` / `game.start_wave` | game | write | 立即动作 op |
+| `world.get_tile` | world | read | `{x,y}` → tile |
+| `world.query_area` | world | read | `{x,y,w,h,tiles?,buildings?,units?}` → area |
+| `entity.list_units` | entity | read | `{team?,limit?,offset?}` |
+| `entity.get_unit` | entity | read | `{id}` |
+| `entity.list_buildings` | entity | read | `{team?,limit?,offset?}` |
+| `entity.get_building` | entity | read | `{id}` |
+| `content.list` | content | read | `{type?,query?,limit?,offset?}` |
+| `content.get` | content | read | `{type,name}` |
+| `action.move_to` | action | write | `{x,y,tolerance?,timeoutTicks?}` |
+| `action.build` | action | write | `{block,x,y,rotation?,config?,timeoutTicks?}` |
+| `action.deconstruct` | action | write | `{x,y,timeoutTicks?}` |
+| `action.mine` | action | write | `{x,y,untilAmount?,timeoutTicks?}` |
+| `action.stop` | action | write | 停止助手 |
+| `action.get` | action | read | `{opId\|op_id}` |
+| `action.cancel` | action | write | `{opId\|op_id}` |
+| `action.list` | action | read | 最近操作 |
+| `events.watch` | events | read | `since?,types?(string\|array),timeoutMs?,max?` |
+| `view.render_map` | view | read | `x?,y?,w?,h?,scale?,format?,grid?,highlightAssistant?` |
+| `view.get_frame` | view | read | 501 unsupported（headless） |
+
+`view.render_map` 细节：先调用 `game.get_state` 获取地图尺寸与 assistant/core 中心；默认 `w=40,h=30`，中心对齐后 clamp 到地图范围与 400 上限；调用 mod `/v1/area` 获取 tiles/buildings/units，反序列化为 `AreaSnapshot` 后渲染：
+
+- `png`：`ToolResult.image {mimeType:"image/png", data: base64, width, height}`，`data` 含 `x,y,w,h,scale,format,width,height,bytes`；
+- `svg`：`data.svg` 为自包含 SVG；
+- `ascii`：`data.ascii` 与 `text` 均为 ASCII 图；
+- 未知 format → 400；渲染校验失败 → 400。
+
+## 6. 示意渲染
+
+`crates/render` 提供稳定公开 API：`AreaSnapshot/TileInfo/BuildingInfo/UnitInfo`、`RenderFormat`、`RenderOptions`、`RenderError`、`dimensions()`、`render_png/svg/ascii()`。
+
+### 6.1 坐标与校验
+
+- tile 坐标为绝对坐标；viewport 为 `x..x+w` / `y..y+h`；像素原点左上。
+- tile `(x,y)` 对应像素 `((x-area.x)*scale, (y-area.y)*scale)`；单位使用 tile 浮点坐标。
+- 校验：`w/h > 0`；`w,h <= 400`；`scale` clamp 4..32；像素宽高 `<= 1600`，否则 `Invalid`。
+- 空数据/缺字段/NaN/越界安全忽略，不 panic。
+
+### 6.2 色彩与图元
+
+- 地形按 floor 名子串确定性配色（水蓝、沙黄、草绿、雪/冰浅色、石/玄武岩灰、土灰棕、熔岩橙红、space 近黑等），未知名称用 FNV-1a hash 生成稳定 RGB。
+- 矿石：`overlay` 非空且非 air，或存在 `drop` 时按矿石名配色（copper orange、lead purple-gray、titanium cyan/blue、thorium magenta、coal dark、scrap gray、beryllium green、tungsten teal、crystal violet，其余 hash），在 tile 内绘制确定性斑点。
+- 静态块：tile.block 非空/air/construct 且未被任何建筑 footprint 覆盖时，绘制深色块 + 边框 + 斜线。
+- 建筑：按 origin + size 生成 footprint，size 降序绘制；填充为队伍色与 block hash 混色，边框队伍色，core 更亮并有双层边框，disabled 变暗，受损画顶部血条。
+- 单位：跳过 dead；队伍色圆（flying 用三角）；assistant 在 `highlight_assistant` 时加亮黄环 + 白点；受损画小血条；`scale >= 4` 至少 2px 半径。
+- PNG：`#101418` 不透明深色背景，`image::RgbaImage` 编码为 PNG（确定性）。
+- SVG：合法自包含 `<svg>`，`viewBox="0 0 width height"`，等价 tile/建筑/单位图元，建筑/单位带 `<title>` tooltip（type/id/team/坐标/血量等），XML 转义，无外部资源。
+- ASCII：w 列 h 行：水 `~`、矿 `*`、墙/静态块 `#`、core `C`、其他建筑 `B`、assistant `@`、其他友方 `u`、敌方 `e`（非 sharded 近似）、地面 `.`；行用 `\n` 连接；assistant 覆盖优先级最高。
+
+## 7. 客户端与自动拉起
+
+`ModClient` / `DaemonClient` 从 discovery 读取 base URL + token：
+
+- 连接超时 ~2s，普通请求总超时 35s/40s，流式请求使用独立无总超时的 client。
+- 错误枚举：`Discovery`、`Io`、`Http(reqwest)`、`Api{status,code,category,message,retryable}`、`Parse`，实现 `Display + Error`。
+- `open_stream` 返回 `reqwest::Response`，调用方通过 `bytes_stream()` 消费 NDJSON。
+
+`ensure_daemon()`：先读 daemon discovery 并探测 `/v1/health`；失败则按 `MINDUCTOR_DAEMON_BIN` → 当前可执行文件同目录 `minductord` → `PATH` 查找二进制，以 stdin=null、stdout/stderr 追加到 `daemon_log_path()` 方式拉起，每 200ms 轮询 discovery + health，最多 ~8s；进程提前退出或超时会返回包含日志路径的清晰错误。
+
+## 8. MCP stdio 适配
+
+`crates/mcp` 自实现最小 JSON-RPC 2.0 换行分隔服务器，不引入外部 MCP 框架：
+
+- 启动时 `ensure_daemon()` 并按 `--profile/--include/--exclude` 拉取工具列表缓存；运行时调用仍携带同样过滤参数由 daemon 强制校验。
+- 名称映射：canonical 点号 → MCP 暴露下划线；`api_*` 的 name 参数接受点号与下划线两种形式。
+- 模式：`search` 仅元工具；`hybrid` 元工具 + hot tools（仅在 profile 允许时暴露）；`direct` 元工具 + 全部允许工具。
+- JSON-RPC 方法：
+  - `initialize`：回显客户端 `params.protocolVersion` 或 `"2024-11-05"`；返回 `capabilities{tools:{listChanged:false},resources:{subscribe:false,listChanged:false},prompts:{listChanged:false}}`、`serverInfo{name,version:"0.1.0"}`、`instructions`（搜索优先用法）。
+  - 通知（无 `id`，如 `notifications/initialized`）静默忽略；`ping -> {}`；`tools/list`；`tools/call -> {content:[...], isError}`。
+  - 工具执行错误以 `isError:true` 的 text content 返回，**不**转为 JSON-RPC error；未知方法返回 `-32601`；JSON 解析失败 `-32700`。
+- 结果 content 文本包含 `result.text` + `data` 的紧凑 JSON（有 data 时）；存在 image 时追加 `{type:"image",data,mimeType}`。
+- stdout 只输出协议 JSON，所有日志写 stderr。
+
+## 9. 安全模型
+
+- 默认只监听 loopback；token 随机生成、文件权限 `0600`、父目录 `0700`；所有端点强制 Bearer 鉴权（常量时间比较）。
+- profile/include/exclude 是权限边界而非仅 UI 提示：列表与调用都会校验；写工具标注 `risk=write`，`admin` 保留给未来危险操作。
+- daemon 不执行任意游戏代码，只转发白名单动作；mod 对坐标、范围、资源、解锁、放置合法性做游戏侧校验。
+- 风险点与缓解：loopback 上的其他本机进程若可读 discovery 即可获得 token，因此依赖用户目录权限；未来可加入按工具审批/速率限制/只读模式。
+
+## 10. 路线图
+
+- **mlog / schematic**：解析 Mindustry 蓝图、提供 schematic 查询与差异对比工具（`logic` 分类预留）。
+- **桌面真实帧**：`view.get_frame` 接入桌面 mod 的帧捕获（headless 下保持 unsupported 明确报错）。
+- **Streamable HTTP**：在 stdio 之外提供 HTTP MCP 传输与多会话。
+- **多游戏会话**：daemon 同时管理多个 bridge discovery，按 session 路由。
+- **编排器**：组合动作（移动到 → 建造队列 → 等待事件）与失败重试策略。
+- **mlog 逻辑与监控**：读取 processor 代码、变量、显示面板；提供告警/触发器。

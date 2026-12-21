@@ -1,5 +1,6 @@
 /target/
 mod/build/
+.minductor/
 *.class
 *.jar
 .DS_Store

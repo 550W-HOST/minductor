@@ -1,0 +1,84 @@
+# 开发流程约定
+
+本项目的开发流程目标是：**状态可预测、路径固定、尽量不使用 `/tmp`**。
+
+## 目录约定
+
+| 路径 | 用途 | 是否提交 |
+| --- | --- | --- |
+| `mod/`、`crates/`、`scripts/`、`docs/` | 源码、脚本与文档 | 是 |
+| `target/` | Cargo 构建产物 | 否 |
+| `mod/build/` | mod 编译产物 | 否 |
+| `.minductor/` | 本项目**开发期**的全部运行时状态 | 否（gitignore） |
+| `$MINDUCTOR_HOME`（默认 `~/.local/share/minductor`） | 用户级工具链/缓存（JDK 17、`server-release.jar`、Mindustry runtime 数据） | 外部目录，不提交 |
+
+`.minductor/` 内部结构（由 `scripts/dev-env.sh` 自动创建并使用）：
+
+```text
+.minductor/
+├── run/          # bridge.json / daemon.json / server.pid
+├── logs/         # server.log / daemon.log
+├── tmp/          # 临时调试文件、一次性输出
+├── artifacts/    # 渲染图、截图、测试输出等
+└── smoke/        # scripts/smoke.sh 的隔离运行目录（每次清理）
+```
+
+**不要在 `/tmp` 下创建项目脚本、交接文件、测试 discovery 或调试产物**；一次性文件放 `.minductor/tmp/`，可复用的放 `docs/`、`scripts/` 或 `.minductor/artifacts/`。需要全新环境时执行 `just clean-dev`（或 `rm -rf .minductor`）。
+
+## 标准流程
+
+```bash
+# 1. 首次准备（幂等）：JDK 17 + server-release.jar + mod jar
+./scripts/bootstrap.sh
+
+# 2. 激活开发环境（设置 discovery/log/daemon 二进制路径）
+source scripts/dev-env.sh
+
+# 3. 启动/查看/停止带 mod 的 headless 服务器
+./scripts/start-server.sh
+./target/debug/minductor status
+./target/debug/minductor doctor
+./scripts/stop-server.sh
+
+# 4. 构建与测试
+cargo build --workspace
+cargo test --workspace
+./scripts/smoke.sh
+```
+
+如果安装了 `just`，可以用等价入口：
+
+```bash
+just bootstrap   # 准备环境
+just build       # cargo build --workspace
+just test        # cargo test --workspace
+just start       # 启动 headless server
+just stop        # 停止 headless server
+just smoke       # 端到端冒烟（需要 server 已启动）
+just env         # 打印 source scripts/dev-env.sh
+just clean-dev   # 清理 .minductor/
+```
+
+## Discovery 与运行时默认值
+
+`source scripts/dev-env.sh` 后，开发期 discovery 固定为：
+
+- mod bridge：`./.minductor/run/bridge.json`
+- daemon：`./.minductor/run/daemon.json`
+- daemon 日志：`./.minductor/logs/daemon.log`
+
+不带 `dev-env.sh` 时，程序自身遵循 XDG 约定（不再回退到 `/tmp`）：
+
+1. 显式环境变量 `MINDUCTOR_DISCOVERY` / `MINDUCTOR_DAEMON_DISCOVERY`；
+2. `$XDG_RUNTIME_DIR/minductor/`（若设置）；
+3. `$XDG_STATE_HOME/minductor/`，否则 `~/.local/state/minductor/`。
+
+## 开发与测试纪律
+
+- 启动/停止服务器一律用 `scripts/start-server.sh` / `scripts/stop-server.sh`，通过 `.minductor/run/server.pid` 防重复与安全停止；不要 `pkill` 模糊匹配。
+- 集成测试若需要独立 daemon，使用 `.minductor/tmp/` 或 `.minductor/smoke/` 下的 discovery/日志，端口避开 `47600`/`47610`；测试结束停止自己启动的进程并清理临时目录。
+- 写操作测试在 sandbox 地图或独立 server 实例上进行，避免破坏共享的调试服务器状态。
+- 渲染/导出产物默认写入 `.minductor/artifacts/`。
+- 构建下载的临时文件放在目标目录旁边（如 `$MINDUCTOR_HOME/tmp/`），不使用 `/tmp`。
+- 任务交接与协作使用 Zeron 项目 `minductor` 中的项目会话（通过 `send_message` 发送交接说明），避免在 `/tmp` 留存交接文件。
+- 修改完成后至少执行：`cargo build --workspace`、`cargo test --workspace`、必要时 `scripts/smoke.sh`。

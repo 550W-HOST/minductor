@@ -1,1 +1,1560 @@
-// placeholder - implemented by core Rust task
+//! Minductor daemon: tool registry, filtering, dispatch and streaming proxy.
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use futures_util::StreamExt;
+use minductor_client::{ClientError, DaemonClient, ModClient};
+use minductor_protocol::{
+    default_bridge_discovery, default_daemon_discovery, ApiErrorBody, ApiErrorInfo,
+    DaemonDiscovery, ToolCallRequest, ToolImage, ToolResult, ToolSearchHit, ToolSpec,
+    MINDUCTOR_VERSION, PROTOCOL_VERSION,
+};
+use minductor_render::{
+    render_ascii, render_png, render_svg, AreaSnapshot, RenderError, RenderFormat, RenderOptions,
+};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct DaemonOptions {
+    pub bind: String,
+    pub port: u16,
+    pub discovery_path: PathBuf,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            bind: std::env::var("MINDUCTOR_DAEMON_BIND").unwrap_or_else(|_| "127.0.0.1".to_string()),
+            port: std::env::var("MINDUCTOR_DAEMON_PORT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(47610),
+            discovery_path: default_daemon_discovery(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    token: String,
+    started: Instant,
+    version: &'static str,
+}
+
+#[derive(Debug)]
+struct ToolError {
+    status: u16,
+    code: String,
+    category: String,
+    message: String,
+    retryable: bool,
+}
+
+impl ToolError {
+    fn new(status: u16, code: &str, category: &str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.to_string(),
+            category: category.to_string(),
+            message: message.into(),
+            retryable: matches!(status, 502 | 503 | 504),
+        }
+    }
+    fn input(message: impl Into<String>) -> Self {
+        Self::new(400, "invalid_input", "input", message)
+    }
+    fn not_found(message: impl Into<String>) -> Self {
+        Self::new(404, "not_found", "input", message)
+    }
+    fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(501, "unsupported", "game", message)
+    }
+    fn internal(message: impl Into<String>) -> Self {
+        Self::new(500, "internal_error", "internal", message)
+    }
+    fn transport(message: impl Into<String>) -> Self {
+        Self::new(503, "mod_unavailable", "transport", message)
+    }
+    fn into_response(self) -> Response {
+        error_response(self.status, &self.code, &self.category, &self.message, self.retryable)
+    }
+}
+
+impl From<ClientError> for ToolError {
+    fn from(err: ClientError) -> Self {
+        match err {
+            ClientError::Api { status, code, message, retryable, .. } => {
+                let (status, category) = match status {
+                    400 => (400, "input"),
+                    404 => (404, "input"),
+                    409 | 422 => (status, if status == 409 { "game" } else { "rule" }),
+                    503 => (503, "transport"),
+                    500 => (500, "internal"),
+                    s if s >= 500 => (s, "transport"),
+                    s => (s, "input"),
+                };
+                let retryable = retryable || matches!(status, 502 | 503 | 504);
+                ToolError {
+                    status,
+                    code,
+                    category: category.to_string(),
+                    message,
+                    retryable,
+                }
+            }
+            ClientError::Discovery(m) => ToolError::transport(format!("mod bridge unavailable: {m}")),
+            ClientError::Io(m) => ToolError::transport(format!("mod bridge io error: {m}")),
+            ClientError::Http(e) => ToolError::transport(format!("mod bridge request failed: {e}")),
+            ClientError::Parse(m) => ToolError::transport(format!("mod bridge response error: {m}")),
+        }
+    }
+}
+
+fn error_response(status: u16, code: &str, category: &str, message: &str, retryable: bool) -> Response {
+    let body = ApiErrorBody {
+        ok: false,
+        error: ApiErrorInfo {
+            code: code.to_string(),
+            category: category.to_string(),
+            message: message.to_string(),
+            retryable,
+        },
+    };
+    let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status_code, Json(body)).into_response()
+}
+
+fn json_ok(value: Value) -> Response {
+    (StatusCode::OK, Json(value)).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Tool registry
+// ---------------------------------------------------------------------------
+
+fn schema_object(properties: Value, required: Vec<&str>) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".into(), json!("object"));
+    obj.insert("properties".into(), properties);
+    if !required.is_empty() {
+        obj.insert("required".into(), json!(required));
+    }
+    obj.insert("additionalProperties".into(), json!(false));
+    Value::Object(obj)
+}
+
+fn prop(kind: &str, desc: &str) -> Value {
+    json!({"type": kind, "description": desc})
+}
+
+fn prop_enum(kind: &str, desc: &str, values: &[&str]) -> Value {
+    json!({"type": kind, "description": desc, "enum": values})
+}
+
+fn spec(
+    name: &str,
+    category: &str,
+    summary: &str,
+    description: &str,
+    risk: &str,
+    input_schema: Value,
+    examples: Vec<Value>,
+) -> ToolSpec {
+    ToolSpec {
+        name: name.to_string(),
+        category: category.to_string(),
+        summary: summary.to_string(),
+        description: description.to_string(),
+        risk: risk.to_string(),
+        input_schema,
+        examples,
+    }
+}
+
+fn build_registry() -> Vec<ToolSpec> {
+    let map_center_props = json!({
+        "x": prop("integer", "Left tile x of viewport (defaults to center on assistant/core)"),
+        "y": prop("integer", "Top tile y of viewport (defaults to center on assistant/core)"),
+        "w": {"type": "integer", "description": "Viewport width in tiles", "default": 40},
+        "h": {"type": "integer", "description": "Viewport height in tiles", "default": 30},
+        "scale": {"type": "integer", "description": "Pixels per tile, clamped 4..32", "default": 12},
+        "format": {"type": "string", "enum": ["png", "svg", "ascii"], "default": "png"},
+        "grid": {"type": "boolean", "default": false},
+        "highlightAssistant": {"type": "boolean", "default": true}
+    });
+
+    vec![
+        spec(
+            "session.ping", "session", "Ping the daemon",
+            "Returns daemon liveness, version and pid. Useful to check the MCP/CLI connection.",
+            "read",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
+            "game.get_state", "game", "Get game state snapshot",
+            "Returns in-game state: tick, wave, paused, map, team, core, resources, counts and assistant.",
+            "read",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
+            "game.pause", "game", "Pause the game",
+            "Pauses the current game simulation.",
+            "write",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
+            "game.resume", "game", "Resume the game",
+            "Resumes the current game simulation.",
+            "write",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
+            "game.start_wave", "game", "Start the next wave",
+            "Triggers the next enemy wave immediately.",
+            "write",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
+            "world.get_tile", "world", "Get one tile",
+            "Returns floor, overlay, block, solid, drop and building info for a tile coordinate.",
+            "read",
+            schema_object(
+                json!({
+                    "x": prop("integer", "Tile x coordinate"),
+                    "y": prop("integer", "Tile y coordinate")
+                }),
+                vec!["x", "y"],
+            ),
+            vec![json!({"x": 116, "y": 73})],
+        ),
+        spec(
+            "world.query_area", "world", "Query a rectangular area",
+            "Returns tiles, buildings and units inside a tile-coordinate rectangle (max 32768 tiles).",
+            "read",
+            schema_object(
+                json!({
+                    "x": prop("integer", "Left tile x"),
+                    "y": prop("integer", "Top tile y"),
+                    "w": prop("integer", "Width in tiles"),
+                    "h": prop("integer", "Height in tiles"),
+                    "tiles": {"type": "boolean", "default": true},
+                    "buildings": {"type": "boolean", "default": true},
+                    "units": {"type": "boolean", "default": true}
+                }),
+                vec!["x", "y", "w", "h"],
+            ),
+            vec![json!({"x": 112, "y": 70, "w": 8, "h": 6})],
+        ),
+        spec(
+            "entity.list_units", "entity", "List units",
+            "Lists living units with pagination, optionally filtered by team.",
+            "read",
+            schema_object(
+                json!({
+                    "team": prop("string", "Optional team name filter, e.g. sharded"),
+                    "limit": {"type": "integer", "default": 100},
+                    "offset": {"type": "integer", "default": 0}
+                }),
+                vec![],
+            ),
+            vec![json!({"team": "sharded", "limit": 20})],
+        ),
+        spec(
+            "entity.get_unit", "entity", "Get a unit by id",
+            "Returns details for a single living unit id.",
+            "read",
+            schema_object(json!({"id": prop("integer", "Unit id")}), vec!["id"]),
+            vec![json!({"id": 225})],
+        ),
+        spec(
+            "entity.list_buildings", "entity", "List buildings",
+            "Lists buildings with pagination, optionally filtered by team.",
+            "read",
+            schema_object(
+                json!({
+                    "team": prop("string", "Optional team name filter"),
+                    "limit": {"type": "integer", "default": 100},
+                    "offset": {"type": "integer", "default": 0}
+                }),
+                vec![],
+            ),
+            vec![json!({"limit": 20})],
+        ),
+        spec(
+            "entity.get_building", "entity", "Get a building by id",
+            "Returns details for a single building id.",
+            "read",
+            schema_object(json!({"id": prop("integer", "Building id")}), vec!["id"]),
+            vec![json!({"id": 210})],
+        ),
+        spec(
+            "content.list", "content", "Search content catalog",
+            "Lists/searches blocks, items, liquids or units by name or localized name.",
+            "read",
+            schema_object(
+                json!({
+                    "type": prop_enum("string", "Content type", &["blocks", "items", "liquids", "units"]),
+                    "query": prop("string", "Case-insensitive substring query"),
+                    "limit": {"type": "integer", "default": 50},
+                    "offset": {"type": "integer", "default": 0}
+                }),
+                vec![],
+            ),
+            vec![json!({"type": "blocks", "query": "conveyor", "limit": 5})],
+        ),
+        spec(
+            "content.get", "content", "Get content detail",
+            "Returns detailed metadata for one block, item, liquid or unit by name.",
+            "read",
+            schema_object(
+                json!({
+                    "type": prop_enum("string", "Content type", &["blocks", "items", "liquids", "units"]),
+                    "name": prop("string", "Content name, e.g. copper-conveyor")
+                }),
+                vec!["type", "name"],
+            ),
+            vec![json!({"type": "blocks", "name": "conveyor"})],
+        ),
+        spec(
+            "action.move_to", "action", "Move assistant to a position",
+            "Queues assistant movement to tile-space float coordinates. Returns an operation to poll.",
+            "write",
+            schema_object(
+                json!({
+                    "x": prop("number", "Target x in tiles"),
+                    "y": prop("number", "Target y in tiles"),
+                    "tolerance": prop("number", "Acceptance tolerance in tiles"),
+                    "timeoutTicks": prop("integer", "Timeout in ticks")
+                }),
+                vec!["x", "y"],
+            ),
+            vec![json!({"x": 112.5, "y": 73.5})],
+        ),
+        spec(
+            "action.build", "action", "Queue a build order",
+            "Queues construction of a block at an integer tile coordinate for the assistant.",
+            "write",
+            schema_object(
+                json!({
+                    "block": prop("string", "Block name, e.g. conveyor"),
+                    "x": prop("integer", "Tile x"),
+                    "y": prop("integer", "Tile y"),
+                    "rotation": {"type": "integer", "default": 0},
+                    "config": {"description": "Optional block config (item/liquid/block name or scalar)"},
+                    "timeoutTicks": {"type": "integer", "default": 1200}
+                }),
+                vec!["block", "x", "y"],
+            ),
+            vec![json!({"block": "conveyor", "x": 112, "y": 73, "rotation": 1})],
+        ),
+        spec(
+            "action.deconstruct", "action", "Queue a deconstruct order",
+            "Queues deconstruction of a building at a tile coordinate.",
+            "write",
+            schema_object(
+                json!({
+                    "x": prop("integer", "Tile x"),
+                    "y": prop("integer", "Tile y"),
+                    "timeoutTicks": {"type": "integer", "default": 1200}
+                }),
+                vec!["x", "y"],
+            ),
+            vec![json!({"x": 112, "y": 73})],
+        ),
+        spec(
+            "action.mine", "action", "Queue a mining order",
+            "Queues mining of a resource tile until the requested amount is collected.",
+            "write",
+            schema_object(
+                json!({
+                    "x": prop("integer", "Tile x"),
+                    "y": prop("integer", "Tile y"),
+                    "untilAmount": {"type": "integer", "default": 1},
+                    "timeoutTicks": {"type": "integer", "default": 1200}
+                }),
+                vec!["x", "y"],
+            ),
+            vec![json!({"x": 114, "y": 71, "untilAmount": 2})],
+        ),
+        spec(
+            "action.stop", "action", "Stop current assistant work",
+            "Stops movement/mining and cancels active move/mine operations.",
+            "write",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
+            "action.get", "action", "Get operation status",
+            "Returns the status/progress/data of an operation by opId (also accepts op_id).",
+            "read",
+            schema_object(
+                json!({"opId": prop("string", "Operation id, e.g. op-1")}),
+                vec!["opId"],
+            ),
+            vec![json!({"opId": "op-1"})],
+        ),
+        spec(
+            "action.cancel", "action", "Cancel an operation",
+            "Cancels a running operation by opId.",
+            "write",
+            schema_object(
+                json!({"opId": prop("string", "Operation id")}),
+                vec!["opId"],
+            ),
+            vec![json!({"opId": "op-1"})],
+        ),
+        spec(
+            "action.list", "action", "List recent operations",
+            "Lists recent operation records tracked by the mod.",
+            "read",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
+            "events.watch", "events", "Fetch event batch / window",
+            "Returns recent or new events from the mod event ring buffer with cursor semantics.",
+            "read",
+            schema_object(
+                json!({
+                    "since": {"type": "integer", "default": -1, "description": "-1 for latest, 0 for oldest"},
+                    "types": {"description": "Event type filter, comma string or array of patterns"},
+                    "timeoutMs": {"type": "integer", "default": 1000},
+                    "max": {"type": "integer", "default": 100}
+                }),
+                vec![],
+            ),
+            vec![json!({"since": -1, "types": ["op.*", "block.*"], "timeoutMs": 500})],
+        ),
+        spec(
+            "view.render_map", "view", "Render schematic map view",
+            "Renders an area snapshot as PNG (inline image), SVG or ASCII. Defaults viewport 40x30 centered on assistant/core.",
+            "read",
+            schema_object(map_center_props, vec![]),
+            vec![json!({"w": 40, "h": 30, "format": "ascii"}), json!({"format": "png", "scale": 10})],
+        ),
+        spec(
+            "view.get_frame", "view", "Get real desktop frame (unsupported headless)",
+            "Returns an unsupported error in headless mode; real frames require the desktop mod with a renderer.",
+            "read",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Profiles / filters
+// ---------------------------------------------------------------------------
+
+const CORE_CATEGORIES: &[&str] = &["session", "game", "events"];
+const BUILDER_EXTRA: &[&str] = &["world", "entity", "content", "action", "view"];
+const LOGIC_EXTRA: &[&str] = &["world", "content", "logic", "schematic"];
+const VISION_EXTRA: &[&str] = &["world", "view"];
+const ALL_CATEGORIES: &[&str] = &[
+    "session", "game", "world", "entity", "content", "action", "events", "view", "logic",
+    "schematic",
+];
+
+fn profile_categories(profile: &str) -> Option<Vec<&'static str>> {
+    match profile.trim().to_ascii_lowercase().as_str() {
+        "core" => Some(CORE_CATEGORIES.to_vec()),
+        "builder" | "commander" => {
+            let mut v = CORE_CATEGORIES.to_vec();
+            v.extend_from_slice(BUILDER_EXTRA);
+            Some(v)
+        }
+        "logic" => {
+            let mut v = CORE_CATEGORIES.to_vec();
+            v.extend_from_slice(LOGIC_EXTRA);
+            Some(v)
+        }
+        "vision" => {
+            let mut v = CORE_CATEGORIES.to_vec();
+            v.extend_from_slice(VISION_EXTRA);
+            Some(v)
+        }
+        "full" | "admin" => Some(ALL_CATEGORIES.to_vec()),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Filter {
+    profile: Option<String>,
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl Filter {
+    fn matches_pattern(spec: &ToolSpec, pattern: &str) -> bool {
+        let p = pattern.trim();
+        if p.is_empty() {
+            return false;
+        }
+        if p == "*" {
+            return true;
+        }
+        if p == spec.name || p == spec.category {
+            return true;
+        }
+        if let Some(prefix) = p.strip_suffix(".*") {
+            return spec.name.starts_with(&format!("{prefix}."));
+        }
+        false
+    }
+
+    fn allows(&self, spec: &ToolSpec) -> Result<bool, ToolError> {
+        let profile_ok = match &self.profile {
+            None => true,
+            Some(profile) => {
+                let cats = profile_categories(profile).ok_or_else(|| {
+                    ToolError::input(format!(
+                        "unknown profile '{profile}' (expected core, builder, commander, logic, vision, full or admin)"
+                    ))
+                })?;
+                cats.iter().any(|c| *c == spec.category)
+            }
+        };
+        if !profile_ok {
+            return Ok(false);
+        }
+        if !self.include.is_empty()
+            && !self.include.iter().any(|p| Self::matches_pattern(spec, p))
+        {
+            return Ok(false);
+        }
+        if self.exclude.iter().any(|p| Self::matches_pattern(spec, p)) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+fn split_list(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        for part in item.split(',') {
+            let t = part.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn filter_from_query(profile: Option<String>, include: Option<String>, exclude: Option<String>) -> Filter {
+    Filter {
+        profile: profile.and_then(|p| {
+            let t = p.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        }),
+        include: include
+            .map(|s| split_list(&[s]))
+            .unwrap_or_default(),
+        exclude: exclude
+            .map(|s| split_list(&[s]))
+            .unwrap_or_default(),
+    }
+}
+
+fn filter_tools<'a>(tools: &'a [ToolSpec], filter: &Filter) -> Result<Vec<&'a ToolSpec>, ToolError> {
+    let mut out = Vec::new();
+    for tool in tools {
+        if filter.allows(tool)? {
+            out.push(tool);
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP handlers
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ToolsQuery {
+    profile: Option<String>,
+    include: Option<String>,
+    exclude: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SearchQuery {
+    q: Option<String>,
+    category: Option<String>,
+    limit: Option<usize>,
+    profile: Option<String>,
+    include: Option<String>,
+    exclude: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct EventsQuery {
+    since: Option<i64>,
+    types: Option<String>,
+    #[serde(alias = "timeout_ms")]
+    timeout_ms: Option<i64>,
+    max: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StreamQuery {
+    since: Option<i64>,
+    types: Option<String>,
+    heartbeat_ms: Option<i64>,
+    max_seconds: Option<i64>,
+}
+
+async fn auth_middleware(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let expected = format!("Bearer {}", state.token);
+    if auth.trim() == expected {
+        next.run(request).await
+    } else {
+        error_response(401, "unauthorized", "auth", "Missing or invalid bearer token", false)
+    }
+}
+
+async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
+    let uptime = state.started.elapsed().as_secs();
+    let mod_info = match ModClient::from_env() {
+        Ok(client) => match client.health().await {
+            Ok(health) => {
+                json!({
+                    "connected": true,
+                    "health": health,
+                    "discovery": default_bridge_discovery().to_string_lossy()
+                })
+            }
+            Err(e) => json!({
+                "connected": false,
+                "error": e.to_string(),
+                "discovery": default_bridge_discovery().to_string_lossy()
+            }),
+        },
+        Err(e) => json!({
+            "connected": false,
+            "error": e.to_string(),
+            "discovery": default_bridge_discovery().to_string_lossy()
+        }),
+    };
+    json_ok(json!({
+        "ok": true,
+        "daemon": {
+            "pid": std::process::id(),
+            "version": state.version,
+            "uptimeSeconds": uptime
+        },
+        "mod": mod_info
+    }))
+}
+
+async fn handle_tools(State(_state): State<Arc<AppState>>, Query(q): Query<ToolsQuery>) -> Response {
+    let filter = filter_from_query(q.profile, q.include, q.exclude);
+    let tools = build_registry();
+    match filter_tools(&tools, &filter) {
+        Ok(list) => {
+            let mut out = json!({
+                "ok": true,
+                "count": list.len(),
+                "tools": list
+            });
+            if let Some(p) = &filter.profile {
+                out["profile"] = json!(p);
+            }
+            json_ok(out)
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn handle_search(State(_state): State<Arc<AppState>>, Query(q): Query<SearchQuery>) -> Response {
+    let filter = filter_from_query(q.profile, q.include, q.exclude);
+    let tools = build_registry();
+    let allowed = match filter_tools(&tools, &filter) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let query = q.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
+    let category_filter = q.category.as_ref().map(|c| c.trim().to_ascii_lowercase());
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+
+    let mut hits: Vec<ToolSearchHit> = Vec::new();
+    for tool in allowed {
+        if let Some(cf) = &category_filter {
+            if !cf.is_empty() && tool.category.to_ascii_lowercase() != *cf {
+                continue;
+            }
+        }
+        let name = tool.name.to_ascii_lowercase();
+        let cat = tool.category.to_ascii_lowercase();
+        let summary = tool.summary.to_ascii_lowercase();
+        let desc = tool.description.to_ascii_lowercase();
+        let mut score: i32 = 0;
+        if tokens.is_empty() {
+            score = 1;
+        } else {
+            let mut matched_tokens = 0;
+            for tok in &tokens {
+                let mut s = 0;
+                if name == *tok {
+                    s += 100;
+                } else if name.contains(tok) {
+                    s += 40;
+                }
+                if cat == *tok {
+                    s += 30;
+                } else if cat.contains(tok) {
+                    s += 15;
+                }
+                if summary.contains(tok) {
+                    s += 12;
+                }
+                if desc.contains(tok) {
+                    s += 5;
+                }
+                // Also match dotted segments / underscore variants.
+                let name_flat = name.replace('.', " ");
+                if name_flat.contains(tok) {
+                    s += 10;
+                }
+                if s > 0 {
+                    matched_tokens += 1;
+                    score += s;
+                }
+            }
+            if matched_tokens == 0 || matched_tokens < tokens.len() {
+                // Require all tokens for multi-word queries unless only one matched strongly.
+                if tokens.len() > 1 {
+                    score = if matched_tokens * 2 >= tokens.len() { score / 2 } else { 0 };
+                }
+            }
+        }
+        if score > 0 {
+            hits.push(ToolSearchHit {
+                name: tool.name.clone(),
+                category: tool.category.clone(),
+                summary: tool.summary.clone(),
+                risk: tool.risk.clone(),
+                score,
+            });
+        }
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then(a.name.cmp(&b.name)));
+    hits.truncate(limit);
+    json_ok(json!({"ok": true, "hits": hits}))
+}
+
+async fn handle_describe(
+    State(_state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let tools = build_registry();
+    let wanted = canonical_tool_name(&tools, &name);
+    match tools.iter().find(|t| t.name == wanted) {
+        Some(tool) => json_ok(json!({"ok": true, "tool": tool})),
+        None => error_response(
+            404,
+            "tool_not_found",
+            "input",
+            &format!("No such tool: {name}"),
+            false,
+        ),
+    }
+}
+
+fn canonical_tool_name(tools: &[ToolSpec], name: &str) -> String {
+    if tools.iter().any(|t| t.name == name) {
+        return name.to_string();
+    }
+    let alt = name.replace('_', ".");
+    if tools.iter().any(|t| t.name == alt) {
+        return alt;
+    }
+    let alt2 = name.replace('-', "_").replace('_', ".");
+    if tools.iter().any(|t| t.name == alt2) {
+        return alt2;
+    }
+    name.to_string()
+}
+
+async fn handle_call(State(_state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+    let request: ToolCallRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return error_response(400, "bad_json", "input", &format!("Invalid request JSON: {e}"), false)
+        }
+    };
+    let tools = build_registry();
+    let canonical = canonical_tool_name(&tools, &request.name);
+    let spec = match tools.iter().find(|t| t.name == canonical) {
+        Some(s) => s,
+        None => {
+            return error_response(
+                404,
+                "tool_not_found",
+                "input",
+                &format!("No such tool: {}", request.name),
+                false,
+            )
+        }
+    };
+    let filter = Filter {
+        profile: request.profile.clone().filter(|p| !p.trim().is_empty()),
+        include: split_list(request.include.as_deref().unwrap_or(&[])),
+        exclude: split_list(request.exclude.as_deref().unwrap_or(&[])),
+    };
+    match filter.allows(spec) {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                403,
+                "tool_not_allowed",
+                "rule",
+                &format!("Tool '{}' is not allowed by the active profile/filter", spec.name),
+                false,
+            )
+        }
+        Err(e) => return e.into_response(),
+    }
+    let args = if request.args.is_null() { json!({}) } else { request.args };
+    if !args.is_object() {
+        return error_response(400, "invalid_input", "input", "args must be a JSON object", false);
+    }
+    match dispatch(&spec.name, &args).await {
+        Ok(result) => json_ok(serde_json::to_value(result).unwrap_or_else(|_| json!({"ok": false}))),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn handle_events(Query(q): Query<EventsQuery>) -> Response {
+    let client = match ModClient::from_env() {
+        Ok(c) => c,
+        Err(e) => return ToolError::from(e).into_response(),
+    };
+    let since = q.since.unwrap_or(-1);
+    let timeout_ms = q.timeout_ms.unwrap_or(0);
+    let max = q.max.unwrap_or(100);
+    match client
+        .events(since, q.types.as_deref().unwrap_or(""), timeout_ms, max)
+        .await
+    {
+        Ok(v) => json_ok(v),
+        Err(e) => ToolError::from(e).into_response(),
+    }
+}
+
+async fn handle_stream(Query(q): Query<StreamQuery>) -> Response {
+    let client = match ModClient::from_env() {
+        Ok(c) => c,
+        Err(e) => return ToolError::from(e).into_response(),
+    };
+    let resp = match client
+        .open_stream(
+            q.since.unwrap_or(-1),
+            q.types.as_deref().unwrap_or(""),
+            q.heartbeat_ms.unwrap_or(10000),
+            q.max_seconds.unwrap_or(0),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return ToolError::from(e).into_response(),
+    };
+    let stream = resp.bytes_stream().map(|item| {
+        item.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| {
+            error_response(500, "internal_error", "internal", "failed to build stream", false)
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Tool dispatch
+// ---------------------------------------------------------------------------
+
+fn arg_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+fn arg_i64(args: &Value, key: &str) -> Option<i64> {
+    args.get(key).and_then(|v| match v {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    })
+}
+fn arg_f64(args: &Value, key: &str) -> Option<f64> {
+    args.get(key).and_then(|v| match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    })
+}
+fn arg_bool(args: &Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(|v| match v {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        Value::Number(n) => n.as_i64().map(|x| x != 0),
+        _ => None,
+    })
+}
+fn req_i64(args: &Value, key: &str) -> Result<i64, ToolError> {
+    arg_i64(args, key).ok_or_else(|| ToolError::input(format!("missing required integer argument: {key}")))
+}
+fn req_f64(args: &Value, key: &str) -> Result<f64, ToolError> {
+    arg_f64(args, key).ok_or_else(|| ToolError::input(format!("missing required numeric argument: {key}")))
+}
+fn req_str(args: &Value, key: &str) -> Result<String, ToolError> {
+    arg_str(args, key).ok_or_else(|| ToolError::input(format!("missing required string argument: {key}")))
+}
+
+async fn get_mod() -> Result<ModClient, ToolError> {
+    ModClient::from_env().map_err(ToolError::from)
+}
+
+fn state_summary(state: &Value) -> String {
+    let in_game = state.get("inGame").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !in_game {
+        return "No game running".to_string();
+    }
+    let map = state
+        .pointer("/map/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
+    let wave = state.get("wave").and_then(|v| v.as_i64()).unwrap_or(0);
+    let tick = state.get("tick").and_then(|v| v.as_i64()).unwrap_or(0);
+    let paused = state.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
+    let team = state.get("team").and_then(|v| v.as_str()).unwrap_or("");
+    let units = state.pointer("/counts/units").and_then(|v| v.as_i64()).unwrap_or(0);
+    let buildings = state.pointer("/counts/buildings").and_then(|v| v.as_i64()).unwrap_or(0);
+    let mut s = format!(
+        "map={map} wave={wave} tick={tick} paused={paused} team={team} units={units} buildings={buildings}"
+    );
+    if let Some(a) = state.get("assistant") {
+        if !a.is_null() {
+            let ax = a.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let ay = a.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let id = a.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            s.push_str(&format!(" assistant=#{id}@({ax:.1},{ay:.1})"));
+        }
+    }
+    if let Some(core) = state.get("core") {
+        if !core.is_null() {
+            let cx = core.get("x").and_then(|v| v.as_i64()).unwrap_or(0);
+            let cy = core.get("y").and_then(|v| v.as_i64()).unwrap_or(0);
+            s.push_str(&format!(" core=({cx},{cy})"));
+        }
+    }
+    s
+}
+
+async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
+    match name {
+        "session.ping" => {
+            let data = json!({
+                "pong": true,
+                "pid": std::process::id(),
+                "version": MINDUCTOR_VERSION,
+                "protocolVersion": PROTOCOL_VERSION
+            });
+            Ok(ToolResult::new(
+                format!("pong from minductord {} (pid {})", MINDUCTOR_VERSION, std::process::id()),
+                data,
+            ))
+        }
+        "game.get_state" => {
+            let modc = get_mod().await?;
+            let state = modc.state().await?;
+            let text = format!("Game state: {}", state_summary(&state));
+            Ok(ToolResult::new(text, state))
+        }
+        "game.pause" | "game.resume" | "game.start_wave" => {
+            let modc = get_mod().await?;
+            let kind = match name {
+                "game.pause" => "pause",
+                "game.resume" => "resume",
+                _ => "start_wave",
+            };
+            let op = modc.action(&json!({"kind": kind})).await?;
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("Action {kind} -> {status} ({op_id})"),
+                op,
+            ))
+        }
+        "world.get_tile" => {
+            let x = req_i64(args, "x")?;
+            let y = req_i64(args, "y")?;
+            let modc = get_mod().await?;
+            let tile = modc.tile(x as i32, y as i32).await?;
+            let floor = tile.get("floor").and_then(|v| v.as_str()).unwrap_or("");
+            let block = tile.get("block").and_then(|v| v.as_str()).unwrap_or("");
+            let overlay = tile.get("overlay").and_then(|v| v.as_str()).unwrap_or("");
+            let solid = tile.get("solid").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(ToolResult::new(
+                format!("Tile ({x},{y}) floor={floor} overlay={overlay} block={block} solid={solid}"),
+                tile,
+            ))
+        }
+        "world.query_area" => {
+            let x = req_i64(args, "x")? as i32;
+            let y = req_i64(args, "y")? as i32;
+            let w = req_i64(args, "w")? as i32;
+            let h = req_i64(args, "h")? as i32;
+            let tiles = arg_bool(args, "tiles").unwrap_or(true);
+            let buildings = arg_bool(args, "buildings").unwrap_or(true);
+            let units = arg_bool(args, "units").unwrap_or(true);
+            let modc = get_mod().await?;
+            let area = modc.area(x, y, w, h, tiles, buildings, units).await?;
+            let tc = area.get("tiles").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            let bc = area.get("buildings").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            let uc = area.get("units").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Area ({x},{y}) {w}x{h}: {tc} tiles, {bc} buildings, {uc} units"),
+                area,
+            ))
+        }
+        "entity.list_units" => {
+            let team = arg_str(args, "team").unwrap_or_default();
+            let limit = arg_i64(args, "limit").unwrap_or(100);
+            let offset = arg_i64(args, "offset").unwrap_or(0);
+            let modc = get_mod().await?;
+            let data = modc.units(&team, limit, offset).await?;
+            let total = data.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+            let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Units: showing {count} of {total} (offset {offset})"),
+                data,
+            ))
+        }
+        "entity.get_unit" => {
+            let id = req_i64(args, "id")?;
+            let modc = get_mod().await?;
+            let data = modc.unit(id).await?;
+            let utype = data.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let team = data.get("team").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(ToolResult::new(
+                format!("Unit #{id} type={utype} team={team}"),
+                data,
+            ))
+        }
+        "entity.list_buildings" => {
+            let team = arg_str(args, "team").unwrap_or_default();
+            let limit = arg_i64(args, "limit").unwrap_or(100);
+            let offset = arg_i64(args, "offset").unwrap_or(0);
+            let modc = get_mod().await?;
+            let data = modc.buildings(&team, limit, offset).await?;
+            let total = data.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+            let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Buildings: showing {count} of {total} (offset {offset})"),
+                data,
+            ))
+        }
+        "entity.get_building" => {
+            let id = req_i64(args, "id")?;
+            let modc = get_mod().await?;
+            let data = modc.building(id).await?;
+            let block = data.get("block").and_then(|v| v.as_str()).unwrap_or("");
+            let team = data.get("team").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(ToolResult::new(
+                format!("Building #{id} block={block} team={team}"),
+                data,
+            ))
+        }
+        "content.list" => {
+            let ctype = arg_str(args, "type").unwrap_or_else(|| "blocks".into());
+            let query = arg_str(args, "query").unwrap_or_default();
+            let limit = arg_i64(args, "limit").unwrap_or(50);
+            let offset = arg_i64(args, "offset").unwrap_or(0);
+            let modc = get_mod().await?;
+            let data = modc.content_list(&ctype, &query, limit, offset).await?;
+            let total = data.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+            let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Content {ctype} query='{query}': showing {count} of {total}"),
+                data,
+            ))
+        }
+        "content.get" => {
+            let ctype = req_str(args, "type")?;
+            let cname = req_str(args, "name")?;
+            let modc = get_mod().await?;
+            let data = modc.content_get(&ctype, &cname).await?;
+            let loc = data.get("localizedName").and_then(|v| v.as_str()).unwrap_or("");
+            let kind = data.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(ToolResult::new(
+                format!("Content {kind} {cname} ({loc})"),
+                data,
+            ))
+        }
+        "action.move_to" => {
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("move_to"));
+            body.insert("x".into(), json!(req_f64(args, "x")?));
+            body.insert("y".into(), json!(req_f64(args, "y")?));
+            if let Some(v) = arg_f64(args, "tolerance") {
+                body.insert("tolerance".into(), json!(v));
+            }
+            if let Some(v) = arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks")) {
+                body.insert("timeoutTicks".into(), json!(v));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("move_to queued as {op_id} (status {status})"),
+                op,
+            ))
+        }
+        "action.build" => {
+            let block = req_str(args, "block")?;
+            let x = req_i64(args, "x")?;
+            let y = req_i64(args, "y")?;
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("build"));
+            body.insert("block".into(), json!(block));
+            body.insert("x".into(), json!(x));
+            body.insert("y".into(), json!(y));
+            if let Some(r) = arg_i64(args, "rotation") {
+                body.insert("rotation".into(), json!(r));
+            }
+            if let Some(c) = args.get("config") {
+                if !c.is_null() {
+                    body.insert("config".into(), c.clone());
+                }
+            }
+            if let Some(t) = arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks")) {
+                body.insert("timeoutTicks".into(), json!(t));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("build {block} at ({x},{y}) queued as {op_id}"),
+                op,
+            ))
+        }
+        "action.deconstruct" => {
+            let x = req_i64(args, "x")?;
+            let y = req_i64(args, "y")?;
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("deconstruct"));
+            body.insert("x".into(), json!(x));
+            body.insert("y".into(), json!(y));
+            if let Some(t) = arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks")) {
+                body.insert("timeoutTicks".into(), json!(t));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("deconstruct ({x},{y}) queued as {op_id}"),
+                op,
+            ))
+        }
+        "action.mine" => {
+            let x = req_i64(args, "x")?;
+            let y = req_i64(args, "y")?;
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("mine"));
+            body.insert("x".into(), json!(x));
+            body.insert("y".into(), json!(y));
+            if let Some(v) = arg_i64(args, "untilAmount").or_else(|| arg_i64(args, "until_amount")) {
+                body.insert("untilAmount".into(), json!(v));
+            }
+            if let Some(t) = arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks")) {
+                body.insert("timeoutTicks".into(), json!(t));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("mine ({x},{y}) queued as {op_id}"),
+                op,
+            ))
+        }
+        "action.stop" => {
+            let modc = get_mod().await?;
+            let op = modc.action(&json!({"kind": "stop"})).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            Ok(ToolResult::new(format!("stop executed as {op_id}"), op))
+        }
+        "action.get" => {
+            let op_id = arg_str(args, "opId")
+                .or_else(|| arg_str(args, "op_id"))
+                .ok_or_else(|| ToolError::input("missing required argument: opId"))?;
+            let modc = get_mod().await?;
+            let op = modc.action_get(&op_id).await?;
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            let kind = op.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
+            let progress = op.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            Ok(ToolResult::new(
+                format!("Operation {op_id} kind={kind} status={status} progress={progress:.2}"),
+                op,
+            ))
+        }
+        "action.cancel" => {
+            let op_id = arg_str(args, "opId")
+                .or_else(|| arg_str(args, "op_id"))
+                .ok_or_else(|| ToolError::input("missing required argument: opId"))?;
+            let modc = get_mod().await?;
+            let op = modc.action_cancel(&op_id).await?;
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("Operation {op_id} -> {status}"),
+                op,
+            ))
+        }
+        "action.list" => {
+            let modc = get_mod().await?;
+            let data = modc.actions().await?;
+            let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(ToolResult::new(format!("{count} operations recorded"), data))
+        }
+        "events.watch" => {
+            let since = arg_i64(args, "since").unwrap_or(-1);
+            let types = match args.get("types") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => String::new(),
+            };
+            let timeout_ms = arg_i64(args, "timeoutMs")
+                .or_else(|| arg_i64(args, "timeout_ms"))
+                .unwrap_or(1000);
+            let max = arg_i64(args, "max").unwrap_or(100);
+            let modc = get_mod().await?;
+            let data = modc.events(since, &types, timeout_ms, max).await?;
+            let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+            let latest = data.get("latestSeq").and_then(|v| v.as_i64()).unwrap_or(0);
+            let gap = data.get("gap").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(ToolResult::new(
+                format!("Events: {count} returned, latestSeq={latest}, gap={gap}"),
+                data,
+            ))
+        }
+        "view.render_map" => render_map(args).await,
+        "view.get_frame" => Err(ToolError::unsupported(
+            "view.get_frame is unsupported in this build: real desktop frames require the desktop Mindustry mod with a renderer; the current bridge is headless. Use view.render_map for a schematic instead.",
+        )),
+        other => Err(ToolError::not_found(format!("No such tool: {other}"))),
+    }
+}
+
+async fn render_map(args: &Value) -> Result<ToolResult, ToolError> {
+    let format_str = arg_str(args, "format").unwrap_or_else(|| "png".into());
+    let format = match format_str.to_ascii_lowercase().as_str() {
+        "png" => RenderFormat::Png,
+        "svg" => RenderFormat::Svg,
+        "ascii" | "text" => RenderFormat::Ascii,
+        other => {
+            return Err(ToolError::input(format!(
+                "unknown format '{other}' (expected png, svg or ascii)"
+            )))
+        }
+    };
+    let scale = arg_i64(args, "scale").unwrap_or(12).clamp(4, 32) as u32;
+    let grid = arg_bool(args, "grid").unwrap_or(false);
+    let highlight = arg_bool(args, "highlightAssistant")
+        .or_else(|| arg_bool(args, "highlight_assistant"))
+        .unwrap_or(true);
+
+    let modc = get_mod().await?;
+    let state = modc.state().await?;
+    let map_w = state
+        .pointer("/map/width")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(256) as i32;
+    let map_h = state
+        .pointer("/map/height")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(256) as i32;
+    if map_w <= 0 || map_h <= 0 {
+        return Err(ToolError::new(
+            409,
+            "no_game",
+            "game",
+            "No game running; cannot determine map dimensions",
+        ));
+    }
+
+    let default_w = 40i32;
+    let default_h = 30i32;
+    let w = arg_i64(args, "w").unwrap_or(default_w as i64).max(1) as i32;
+    let h = arg_i64(args, "h").unwrap_or(default_h as i64).max(1) as i32;
+    let w = w.min(map_w).min(400);
+    let h = h.min(map_h).min(400);
+
+    let center = if let Some(a) = state.get("assistant").filter(|a| !a.is_null()) {
+        (
+            a.get("x").and_then(|v| v.as_f64()).unwrap_or(map_w as f64 / 2.0),
+            a.get("y").and_then(|v| v.as_f64()).unwrap_or(map_h as f64 / 2.0),
+        )
+    } else if let Some(c) = state.get("core").filter(|c| !c.is_null()) {
+        let cx = c.get("x").and_then(|v| v.as_f64()).unwrap_or(map_w as f64 / 2.0);
+        let cy = c.get("y").and_then(|v| v.as_f64()).unwrap_or(map_h as f64 / 2.0);
+        let size = c.get("size").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        (cx + size / 2.0, cy + size / 2.0)
+    } else {
+        (map_w as f64 / 2.0, map_h as f64 / 2.0)
+    };
+
+    let mut x = arg_i64(args, "x").unwrap_or_else(|| center.0.floor() as i64 - (w as i64) / 2) as i32;
+    let mut y = arg_i64(args, "y").unwrap_or_else(|| center.1.floor() as i64 - (h as i64) / 2) as i32;
+    x = x.clamp(0, (map_w - w).max(0));
+    y = y.clamp(0, (map_h - h).max(0));
+
+    let area_value = modc.area(x, y, w, h, true, true, true).await?;
+    let snapshot: AreaSnapshot = serde_json::from_value(area_value)
+        .map_err(|e| ToolError::internal(format!("failed to parse area snapshot: {e}")))?;
+    let opts = RenderOptions { scale, grid, highlight_assistant: highlight };
+
+    let mut data = json!({
+        "x": x, "y": y, "w": w, "h": h, "scale": scale,
+        "format": format_str.to_ascii_lowercase(),
+    });
+
+    match format {
+        RenderFormat::Png => {
+            let bytes = render_png(&snapshot, &opts).map_err(map_render_error)?;
+            let (pw, ph) = minductor_render::dimensions(&snapshot, &opts);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            data["width"] = json!(pw);
+            data["height"] = json!(ph);
+            data["bytes"] = json!(bytes.len());
+            let image = ToolImage {
+                mime_type: "image/png".to_string(),
+                data: b64,
+                width: Some(pw),
+                height: Some(ph),
+            };
+            Ok(ToolResult::new(
+                format!(
+                    "Rendered PNG {pw}x{ph} for area ({x},{y}) {w}x{h} scale={scale} ({} bytes)",
+                    bytes.len()
+                ),
+                data,
+            )
+            .with_image(image))
+        }
+        RenderFormat::Svg => {
+            let svg = render_svg(&snapshot, &opts).map_err(map_render_error)?;
+            let (pw, ph) = minductor_render::dimensions(&snapshot, &opts);
+            data["width"] = json!(pw);
+            data["height"] = json!(ph);
+            data["svg"] = json!(svg);
+            Ok(ToolResult::new(
+                format!("Rendered SVG {pw}x{ph} for area ({x},{y}) {w}x{h}"),
+                data,
+            ))
+        }
+        RenderFormat::Ascii => {
+            let ascii = render_ascii(&snapshot, &opts).map_err(map_render_error)?;
+            data["ascii"] = json!(ascii);
+            data["width"] = json!(w);
+            data["height"] = json!(h);
+            Ok(ToolResult::new(ascii, data))
+        }
+    }
+}
+
+fn map_render_error(e: RenderError) -> ToolError {
+    match e {
+        RenderError::Invalid(m) => ToolError::new(400, "render_invalid", "input", m),
+        RenderError::Render(m) => ToolError::internal(format!("render failed: {m}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+fn random_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    // Fallback: mix time and pid.
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        ^ (std::process::id() as u128) << 32;
+    let mut x = seed;
+    let mut out = String::new();
+    for _ in 0..32 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        out.push_str(&format!("{:02x}", (x >> 33) as u8));
+    }
+    out
+}
+
+fn write_discovery(path: &std::path::Path, disc: &DaemonDiscovery) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let text = serde_json::to_vec(disc)?;
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        use std::io::Write;
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&text)?;
+        file.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn bind_addr(bind: &str, port: u16) -> String {
+    if bind.contains(':') && !bind.starts_with('[') {
+        format!("[{bind}]:{port}")
+    } else {
+        format!("{bind}:{port}")
+    }
+}
+
+pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
+    let token = std::env::var("MINDUCTOR_DAEMON_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(random_token);
+    let listener = tokio::net::TcpListener::bind(bind_addr(&opts.bind, opts.port)).await?;
+    let actual_port = listener.local_addr()?.port();
+    let disc_path = opts.discovery_path.clone();
+    let discovery = DaemonDiscovery {
+        protocol_version: PROTOCOL_VERSION,
+        version: MINDUCTOR_VERSION.to_string(),
+        pid: std::process::id(),
+        host: opts.bind.clone(),
+        http_port: actual_port,
+        token: token.clone(),
+        started_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+    };
+    write_discovery(&disc_path, &discovery)?;
+    eprintln!(
+        "[minductord] listening on {} (pid {}, discovery {})",
+        discovery.base_url(),
+        discovery.pid,
+        disc_path.display()
+    );
+
+    let state = Arc::new(AppState {
+        token: token.clone(),
+        started: Instant::now(),
+        version: MINDUCTOR_VERSION,
+    });
+
+    let app = Router::new()
+        .route("/v1/health", get(handle_health))
+        .route("/v1/tools", get(handle_tools))
+        .route("/v1/tools/search", get(handle_search))
+        .route("/v1/tools/call", post(handle_call))
+        .route("/v1/tools/{name}", get(handle_describe))
+        .route("/v1/events", get(handle_events))
+        .route("/v1/stream", get(handle_stream))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .with_state(state.clone());
+
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            match signal(SignalKind::terminate()) {
+                Ok(mut terminate) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = terminate.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        eprintln!("[minductord] shutting down");
+    };
+
+    let serve_result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await;
+
+    // Clean up discovery if it still refers to us.
+    if let Ok(text) = std::fs::read_to_string(&disc_path) {
+        if let Ok(current) = serde_json::from_str::<DaemonDiscovery>(&text) {
+            if current.pid == discovery.pid && current.token == discovery.token {
+                let _ = std::fs::remove_file(&disc_path);
+            }
+        }
+    }
+    let _ = default_daemon_discovery;
+    let _ = DaemonClient::from_discovery;
+    serve_result?;
+    Ok(())
+}
