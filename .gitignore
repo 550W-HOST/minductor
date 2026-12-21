@@ -1,0 +1,7 @@
+/target/
+mod/build/
+*.class
+*.jar
+.DS_Store
+.env
+refs/

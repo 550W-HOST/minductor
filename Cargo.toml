@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/client",
+    "crates/render",
+    "crates/daemon",
+    "crates/cli",
+    "crates/mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "io-util", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+futures-util = "0.3"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+bytes = "1"
+thiserror = "2"
+anyhow = "1"

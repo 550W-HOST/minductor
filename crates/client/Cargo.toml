@@ -1,0 +1,6 @@
+[package]
+name = "minductor-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

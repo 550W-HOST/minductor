@@ -1,0 +1,10 @@
+[package]
+name = "minductor-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+thiserror.workspace = true

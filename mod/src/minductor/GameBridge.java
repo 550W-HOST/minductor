@@ -1,0 +1,1766 @@
+package minductor;
+
+import arc.Core;
+import arc.Events;
+import arc.math.geom.Vec2;
+import arc.util.Log;
+import arc.util.serialization.Jval;
+
+import mindustry.Vars;
+import mindustry.content.Blocks;
+import mindustry.core.GameState;
+import mindustry.ctype.ContentType;
+import mindustry.ctype.UnlockableContent;
+import mindustry.entities.units.BuildPlan;
+import mindustry.game.EventType;
+import mindustry.game.Team;
+import mindustry.gen.Building;
+import mindustry.gen.Groups;
+import mindustry.gen.Unit;
+import mindustry.type.Item;
+import mindustry.type.ItemStack;
+import mindustry.type.Liquid;
+import mindustry.type.UnitType;
+import mindustry.world.Block;
+import mindustry.world.Build;
+import mindustry.world.Tile;
+import mindustry.world.blocks.storage.CoreBlock;
+import mindustry.world.blocks.storage.CoreBlock.CoreBuild;
+import mindustry.world.modules.ItemModule;
+import mindustry.world.modules.LiquidModule;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * In-game bridge: commands/queries/events exposed over a loopback HTTP API.
+ * All game state access runs on the game thread via {@link #call(Callable)}.
+ */
+public final class GameBridge {
+    public static final String MOD_VERSION = "0.1.0";
+    public static final int PROTOCOL_VERSION = 1;
+    private static final long ASSISTANT_FLAG = 0x4d494e4455L;
+    private static final int MAX_EVENTS = 2048;
+    private static final int MAX_OPS = 512;
+    private static final int MAX_AREA_TILES = 32768;
+
+    private final String sessionId = UUID.randomUUID().toString();
+    private final String token;
+    private final long startedAt = System.currentTimeMillis();
+
+    private UnitType assistantType;
+    private Unit assistant;
+    private AssistantController controller;
+
+    private final Object eventLock = new Object();
+    private final ArrayList<Event> events = new ArrayList<>();
+    private long eventSeq = 0;
+    private long oldestEventSeq = 0;
+    private volatile long lastTick = -1;
+
+    private final Map<String, Op> ops = Collections.synchronizedMap(new LinkedHashMap<>());
+    private final AtomicLong opSeq = new AtomicLong();
+
+    private volatile boolean httpRunning = false;
+    private Path discoveryFile;
+    private HttpCall httpCall; // server lifecycle handle, set by MinductorMod
+
+    public interface HttpCall {
+        void stop();
+    }
+
+    public GameBridge() {
+        String configured = System.getenv("MINDUCTOR_TOKEN");
+        this.token = (configured != null && !configured.isEmpty()) ? configured : randomToken();
+    }
+
+    public String sessionId() {
+        return sessionId;
+    }
+
+    public String token() {
+        return token;
+    }
+
+    public long startedAt() {
+        return startedAt;
+    }
+
+    public boolean isHttpRunning() {
+        return httpRunning;
+    }
+
+    public void setHttpRunning(boolean running) {
+        this.httpRunning = running;
+    }
+
+    public void setHttpCall(HttpCall call) {
+        this.httpCall = call;
+    }
+
+    public boolean authorize(String header) {
+        if (header == null) return false;
+        String expected = "Bearer " + token;
+        return constantTimeEquals(header.trim(), expected);
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        byte[] x = a.getBytes(StandardCharsets.UTF_8);
+        byte[] y = b.getBytes(StandardCharsets.UTF_8);
+        int diff = x.length ^ y.length;
+        int len = Math.min(x.length, y.length);
+        for (int i = 0; i < len; i++) diff |= x[i] ^ y[i];
+        return diff == 0;
+    }
+
+    private static String randomToken() {
+        byte[] bytes = new byte[32];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder builder = new StringBuilder(64);
+        for (byte b : bytes) builder.append(String.format("%02x", b));
+        return builder.toString();
+    }
+
+    // ------------------------------------------------------------------
+    // Mod lifecycle
+    // ------------------------------------------------------------------
+
+    /** Called from Mod#loadContent before content is finalized. */
+    public void loadContent() {
+        UnitType base = Vars.content.unit("alpha");
+        if (base == null) {
+            Log.warn("[minductor] base unit 'alpha' not found; falling back to core unit type");
+            return;
+        }
+        try {
+            UnitType type = new UnitType("minductor-alpha");
+            for (Field field : UnitType.class.getFields()) {
+                if (Modifier.isStatic(field.getModifiers())) continue;
+                String name = field.getName();
+                if (name.equals("name") || name.equals("id") || name.equals("minfo")
+                        || name.equals("constructor") || name.equals("localizedName")
+                        || name.equals("description") || name.equals("details")) continue;
+                try {
+                    field.set(type, field.get(base));
+                } catch (Throwable ignored) {
+                }
+            }
+            type.playerControllable = false;
+            type.useUnitCap = false;
+            type.alwaysUnlocked = true;
+            type.hidden = true;
+            Vars.content.handleContent(type);
+            type.localizedName = "Minductor Agent";
+            assistantType = type;
+            Log.info("[minductor] registered assistant unit type: " + type.name);
+        } catch (Throwable error) {
+            Log.err("[minductor] failed to create assistant unit type", error);
+        }
+    }
+
+    /** Called from Mod#init after content is initialized. */
+    public void init() {
+        Events.run(EventType.Trigger.update, this::update);
+        Events.on(EventType.WorldLoadEvent.class, event -> {
+            resetWorld();
+            addEvent("world.load", Jval.newObject()
+                    .put("map", mapName())
+                    .put("width", Vars.world.width())
+                    .put("height", Vars.world.height()));
+        });
+        Events.on(EventType.WaveEvent.class, event -> addEvent("wave.start", Jval.newObject()
+                .put("wave", Vars.state.wave)
+                .put("tick", (long) Vars.state.tick)));
+        Events.on(EventType.BlockBuildEndEvent.class, event -> {
+            if (event == null || event.tile == null) return;
+            Jval data = Jval.newObject()
+                    .put("x", (int) event.tile.x)
+                    .put("y", (int) event.tile.y)
+                    .put("block", event.tile.block() == null ? "" : event.tile.block().name)
+                    .put("team", event.team == null ? "" : event.team.name)
+                    .put("breaking", event.breaking);
+            if (event.unit != null) data.put("unitId", event.unit.id);
+            addEvent(event.breaking ? "block.broken" : "block.built", data);
+        });
+        Events.on(EventType.BlockDestroyEvent.class, event -> {
+            if (event == null || event.tile == null) return;
+            addEvent("block.destroyed", Jval.newObject()
+                    .put("x", (int) event.tile.x)
+                    .put("y", (int) event.tile.y)
+                    .put("block", event.tile.block() == null ? "" : event.tile.block().name));
+        });
+        Events.on(EventType.UnitDestroyEvent.class, event -> {
+            if (event == null || event.unit == null) return;
+            Unit unit = event.unit;
+            addEvent("unit.destroy", Jval.newObject()
+                    .put("id", unit.id)
+                    .put("type", unit.type == null ? "" : unit.type.name)
+                    .put("team", unit.team == null ? "" : unit.team.name)
+                    .put("x", tile(unit.x))
+                    .put("y", tile(unit.y)));
+        });
+        Events.on(EventType.UnitSpawnEvent.class, event -> {
+            if (event == null || event.unit == null) return;
+            Unit unit = event.unit;
+            addEvent("unit.spawn", Jval.newObject()
+                    .put("id", unit.id)
+                    .put("type", unit.type == null ? "" : unit.type.name)
+                    .put("team", unit.team == null ? "" : unit.team.name)
+                    .put("x", tile(unit.x))
+                    .put("y", tile(unit.y)));
+        });
+        Events.on(EventType.CoreChangeEvent.class, event -> {
+            if (event == null || event.core == null) return;
+            addEvent("core.change", buildingJson(event.core));
+        });
+        Events.on(EventType.GameOverEvent.class, event -> addEvent("game.over", Jval.newObject()
+                .put("winner", event.winner == null ? "" : event.winner.name)));
+    }
+
+    public void writeDiscovery(int port, String host) throws IOException {
+        String override = System.getenv("MINDUCTOR_DISCOVERY");
+        Path path;
+        if (override != null && !override.isEmpty()) {
+            path = Paths.get(override);
+        } else {
+            String runtime = System.getenv("XDG_RUNTIME_DIR");
+            if (runtime != null && !runtime.isEmpty()) {
+                path = Paths.get(runtime, "minductor", "bridge.json");
+            } else {
+                String user = System.getProperty("user.name", "user").replaceAll("[^A-Za-z0-9_.-]", "_");
+                path = Paths.get(System.getProperty("java.io.tmpdir", "/tmp"), "minductor-" + user, "bridge.json");
+            }
+        }
+        Path parent = path.toAbsolutePath().getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+            try {
+                Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("rwx------"));
+            } catch (Throwable ignored) {
+            }
+        }
+        discoveryFile = path;
+        Jval info = Jval.newObject()
+                .put("protocolVersion", PROTOCOL_VERSION)
+                .put("modVersion", MOD_VERSION)
+                .put("sessionId", sessionId)
+                .put("token", token)
+                .put("host", host)
+                .put("httpPort", port)
+                .put("pid", ProcessHandle.current().pid())
+                .put("mode", Vars.headless ? "headless" : "desktop")
+                .put("startedAt", startedAt);
+        Path temp = path.resolveSibling(path.getFileName().toString() + ".tmp");
+        Files.writeString(temp, info.toString(Jval.Jformat.plain), StandardCharsets.UTF_8);
+        try {
+            Files.setPosixFilePermissions(temp, PosixFilePermissions.fromString("rw-------"));
+        } catch (Throwable ignored) {
+        }
+        try {
+            Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException atomicUnsupported) {
+            Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
+        }
+        Log.info("[minductor] bridge listening on " + host + ":" + port + " discovery=" + path.toAbsolutePath());
+    }
+
+    public void shutdown() {
+        HttpCall call = httpCall;
+        if (call != null) {
+            try {
+                call.stop();
+            } catch (Throwable ignored) {
+            }
+        }
+        httpRunning = false;
+        Path path = discoveryFile;
+        if (path != null) {
+            try {
+                if (Files.exists(path)) {
+                    String content = Files.readString(path, StandardCharsets.UTF_8);
+                    if (content.contains(sessionId)) Files.deleteIfExists(path);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void resetWorld() {
+        assistant = null;
+        controller = null;
+        lastTick = -1;
+        for (Op op : snapshotOps()) {
+            if (isActive(op)) {
+                finishOp(op, "cancelled", "world_reset", "World was reloaded or reset", null);
+            }
+        }
+    }
+
+    private void update() {
+        lastTick = (long) Vars.state.tick;
+        if (!Vars.state.isGame()) return;
+        ensureAssistant();
+        updateOps();
+    }
+
+    private void ensureAssistant() {
+        if (!Vars.state.isGame()) return;
+        if (assistant != null && !assistant.dead && assistant.isValid()) return;
+        if (assistant != null && assistant.dead) assistant = null;
+        Team team = Vars.state.rules.defaultTeam;
+        if (team == null) team = Team.sharded;
+        CoreBuild core = team.core();
+        if (core == null) return;
+        UnitType type = assistantType;
+        if (type == null && core.block instanceof CoreBlock) {
+            type = ((CoreBlock) core.block).unitType;
+        }
+        if (type == null) return;
+        try {
+            Unit unit = type.create(team);
+            unit.x = core.x;
+            unit.y = core.y;
+            unit.health = type.health;
+            unit.maxHealth = type.health;
+            unit.spawnedByCore(false);
+            unit.flag(ASSISTANT_FLAG);
+            AssistantController next = new AssistantController(unit);
+            unit.controller(next);
+            boolean oldIgnoreCap = team.ignoreUnitCap;
+            team.ignoreUnitCap = true;
+            try {
+                unit.add();
+            } finally {
+                team.ignoreUnitCap = oldIgnoreCap;
+            }
+            assistant = unit;
+            controller = next;
+            Log.info("[minductor] assistant spawned: id=" + unit.id + " type=" + type.name
+                    + " team=" + team.name + " at=" + tile(unit.x) + "," + tile(unit.y));
+            addEvent("assistant.spawn", Jval.newObject()
+                    .put("id", unit.id)
+                    .put("type", type.name)
+                    .put("team", team.name)
+                    .put("x", tile(unit.x))
+                    .put("y", tile(unit.y)));
+        } catch (Throwable error) {
+            Log.err("[minductor] failed to spawn assistant", error);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Game-thread dispatch
+    // ------------------------------------------------------------------
+
+    public <T> T call(Callable<T> task) throws ApiException {
+        CompletableFuture<T> future = new CompletableFuture<>();
+        Core.app.post(() -> {
+            try {
+                future.complete(task.call());
+            } catch (Throwable error) {
+                future.completeExceptionally(error);
+            }
+        });
+        try {
+            return future.get(15, TimeUnit.SECONDS);
+        } catch (TimeoutException timeout) {
+            throw new ApiException(503, "game_timeout", "Timed out waiting for the game thread");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new ApiException(503, "interrupted", "Interrupted while waiting for the game thread");
+        } catch (ExecutionException failure) {
+            Throwable cause = failure.getCause();
+            if (cause instanceof ApiException) throw (ApiException) cause;
+            if (cause instanceof RuntimeException) {
+                throw new ApiException(500, "game_error", cause.getMessage() == null
+                        ? cause.getClass().getSimpleName() : cause.getMessage());
+            }
+            throw new ApiException(500, "game_error", String.valueOf(cause));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Queries
+    // ------------------------------------------------------------------
+
+    private static float tile(float pixels) {
+        return pixels / (float) Vars.tilesize;
+    }
+
+    private static String mapName() {
+        try {
+            return Vars.state.map == null ? "" : Vars.state.map.name();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static boolean inBounds(int x, int y) {
+        return x >= 0 && y >= 0 && x < Vars.world.width() && y < Vars.world.height();
+    }
+
+    private static CoreBuild teamCore(Team team) {
+        if (team == null) return null;
+        try {
+            return team.core();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Jval itemsJson(ItemModule items) {
+        Jval out = Jval.newObject();
+        if (items == null) return out;
+        for (Item item : Vars.content.items()) {
+            int amount = items.get(item);
+            if (amount != 0) out.put(item.name, amount);
+        }
+        return out;
+    }
+
+    private static Jval liquidsJson(LiquidModule liquids) {
+        Jval out = Jval.newObject();
+        if (liquids == null) return out;
+        for (Liquid liquid : Vars.content.liquids()) {
+            float amount = liquids.get(liquid);
+            if (amount > 0f) out.put(liquid.name, round2(amount));
+        }
+        return out;
+    }
+
+    private static float round2(float value) {
+        return Math.round(value * 100f) / 100f;
+    }
+
+    private static String colorHex(arc.graphics.Color color) {
+        if (color == null) return "";
+        return String.format("%08x", color.rgba());
+    }
+
+    private static Jval stackJson(ItemStack stack) {
+        if (stack == null || stack.item == null) return null;
+        return Jval.newObject().put("item", stack.item.name).put("amount", stack.amount);
+    }
+
+    private Jval coreJson(CoreBuild core) {
+        if (core == null) return null;
+        Jval out = buildingJson(core);
+        out.put("itemCapacity", core.storageCapacity);
+        out.put("items", itemsJson(core.items));
+        return out;
+    }
+
+    private Jval assistantJson() {
+        if (assistant == null) return null;
+        Unit unit = assistant;
+        Jval out = unitJson(unit, true);
+        out.put("buildRange", round2(unit.type.buildRange / (float) Vars.tilesize));
+        out.put("mineRange", round2(unit.type.mineRange / (float) Vars.tilesize));
+        out.put("itemCapacity", unit.type.itemCapacity);
+        out.put("flying", unit.type.flying);
+        out.put("canBuild", unit.type.buildSpeed > 0f);
+        Vec2 target = controller == null ? null : controller.target();
+        if (target != null) {
+            out.put("moveTarget", Jval.newObject()
+                    .put("x", round2(tile(target.x)))
+                    .put("y", round2(tile(target.y))));
+        }
+        return out;
+    }
+
+    private Jval unitJson(Unit unit, boolean includeAssistantFlag) {
+        if (unit == null) return null;
+        Jval out = Jval.newObject()
+                .put("id", unit.id)
+                .put("type", unit.type == null ? "" : unit.type.name)
+                .put("team", unit.team == null ? "" : unit.team.name)
+                .put("x", round2(tile(unit.x)))
+                .put("y", round2(tile(unit.y)))
+                .put("health", round2(unit.health))
+                .put("maxHealth", round2(unit.maxHealth))
+                .put("dead", unit.dead)
+                .put("flying", unit.type != null && unit.type.flying);
+        if (includeAssistantFlag) {
+            out.put("isAI", unit.isAI())
+                    .put("isPlayer", unit.isPlayer())
+                    .put("assistant", unit == assistant);
+        }
+        Jval stack = stackJson(unit.stack);
+        if (stack != null) out.put("stack", stack);
+        return out;
+    }
+
+    private Jval buildingJson(Building building) {
+        if (building == null) return null;
+        Jval out = Jval.newObject()
+                .put("id", building.id)
+                .put("block", building.block == null ? "" : building.block.name)
+                .put("team", building.team == null ? "" : building.team.name)
+                .put("x", building.tileX())
+                .put("y", building.tileY())
+                .put("size", building.block == null ? 0 : building.block.size)
+                .put("health", round2(building.health))
+                .put("maxHealth", round2(building.maxHealth))
+                .put("enabled", building.enabled)
+                .put("efficiency", round2(building.efficiency));
+        try {
+            Object config = building.config();
+            if (config != null) out.put("config", String.valueOf(config));
+        } catch (Throwable ignored) {
+        }
+        Jval items = itemsJson(building.items);
+        if (items.asObject().size > 0) out.put("items", items);
+        Jval liquids = liquidsJson(building.liquids);
+        if (liquids.asObject().size > 0) out.put("liquids", liquids);
+        return out;
+    }
+
+    public Jval stateJson() throws ApiException {
+        return call(() -> {
+            if (!Vars.state.isGame()) {
+                return Jval.newObject()
+                        .put("inGame", false)
+                        .put("headless", Vars.headless)
+                        .put("tick", lastTick);
+            }
+            ensureAssistant();
+            Team team = Vars.state.rules.defaultTeam;
+            if (team == null) team = Team.sharded;
+            CoreBuild core = teamCore(team);
+            Jval out = Jval.newObject()
+                    .put("inGame", true)
+                    .put("headless", Vars.headless)
+                    .put("paused", Vars.state.isPaused())
+                    .put("gameOver", Vars.state.gameOver)
+                    .put("tick", (long) Vars.state.tick)
+                    .put("wave", Vars.state.wave)
+                    .put("waveTime", round2(Vars.state.wavetime))
+                    .put("team", team.name)
+                    .put("map", Jval.newObject()
+                            .put("name", mapName())
+                            .put("width", Vars.world.width())
+                            .put("height", Vars.world.height())
+                            .put("mode", Vars.state.rules.mode() == null ? "" : Vars.state.rules.mode().name())
+                            .put("campaign", Vars.state.isCampaign()))
+                    .put("rules", Jval.newObject()
+                            .put("infiniteResources", Vars.state.rules.infiniteResources)
+                            .put("waveTimer", Vars.state.rules.waveTimer))
+                    .put("counts", Jval.newObject()
+                            .put("units", Groups.unit.size())
+                            .put("buildings", Groups.build.size())
+                            .put("players", Groups.player.size()));
+            if (core != null) {
+                out.put("core", coreJson(core));
+                out.put("resources", itemsJson(core.items));
+            } else {
+                out.put("core", Jval.read("null"));
+                out.put("resources", Jval.newObject());
+            }
+            Jval assistantValue = assistantJson();
+            if (assistantValue != null) out.put("assistant", assistantValue);
+            else out.put("assistant", Jval.read("null"));
+            return out;
+        });
+    }
+
+    public Jval healthJson() {
+        Jval out = Jval.newObject()
+                .put("ok", true)
+                .put("protocolVersion", PROTOCOL_VERSION)
+                .put("modVersion", MOD_VERSION)
+                .put("sessionId", sessionId)
+                .put("pid", ProcessHandle.current().pid())
+                .put("mode", Vars.headless ? "headless" : "desktop")
+                .put("headless", Vars.headless)
+                .put("startedAt", startedAt)
+                .put("tick", lastTick);
+        try {
+            out.put("inGame", Vars.state.isGame());
+            out.put("paused", Vars.state.isPaused());
+            out.put("gameVersion", Vars.state.isGame() ? mapName() : "");
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    public Jval capabilitiesJson() {
+        Jval actions = Jval.newArray();
+        for (String kind : new String[]{"move_to", "stop", "mine", "build", "deconstruct",
+                "pause", "resume", "start_wave"}) {
+            actions.add(kind);
+        }
+        Jval endpoints = Jval.newArray();
+        for (String endpoint : new String[]{"/v1/health", "/v1/capabilities", "/v1/state",
+                "/v1/tile", "/v1/area", "/v1/content", "/v1/units", "/v1/buildings",
+                "/v1/actions", "/v1/events", "/v1/stream"}) {
+            endpoints.add(endpoint);
+        }
+        return Jval.newObject()
+                .put("protocolVersion", PROTOCOL_VERSION)
+                .put("modVersion", MOD_VERSION)
+                .put("headless", Vars.headless)
+                .put("actions", actions)
+                .put("endpoints", endpoints);
+    }
+
+    public Jval tileJson(int x, int y) throws ApiException {
+        return call(() -> {
+            if (!inBounds(x, y)) throw new ApiException(404, "out_of_bounds", "Tile is outside the map");
+            Tile tile = Vars.world.tile(x, y);
+            if (tile == null) throw new ApiException(404, "tile_not_found", "Tile not found");
+            return tileTerrainJson(tile, true);
+        });
+    }
+
+    private Jval tileTerrainJson(Tile tile, boolean includeBuilding) {
+        Jval out = Jval.newObject()
+                .put("x", (int) tile.x)
+                .put("y", (int) tile.y)
+                .put("floor", tile.floor() == null ? "" : tile.floor().name)
+                .put("overlay", tile.overlay() == null ? "" : tile.overlay().name)
+                .put("block", tile.block() == null ? "" : tile.block().name)
+                .put("solid", tile.solid());
+        Item drop = tile.drop();
+        if (drop != null) out.put("drop", drop.name);
+        if (includeBuilding && tile.build != null) out.put("building", buildingJson(tile.build));
+        return out;
+    }
+
+    public Jval areaJson(int x, int y, int w, int h, boolean includeTiles,
+                         boolean includeBuildings, boolean includeUnits) throws ApiException {
+        return call(() -> {
+            int mapW = Vars.world.width();
+            int mapH = Vars.world.height();
+            if (w <= 0 || h <= 0) throw new ApiException(400, "bad_request", "w and h must be positive");
+            if (x < 0 || y < 0 || x + w > mapW || y + h > mapH) {
+                throw new ApiException(400, "out_of_bounds", "Area is outside the map bounds");
+            }
+            if (w * h > MAX_AREA_TILES) {
+                throw new ApiException(400, "area_too_large",
+                        "Requested area " + (w * h) + " exceeds limit " + MAX_AREA_TILES);
+            }
+            Jval out = Jval.newObject()
+                    .put("x", x).put("y", y).put("w", w).put("h", h)
+                    .put("mapWidth", mapW).put("mapHeight", mapH);
+            if (includeTiles) {
+                Jval tiles = Jval.newArray();
+                for (int ty = y; ty < y + h; ty++) {
+                    for (int tx = x; tx < x + w; tx++) {
+                        Tile tile = Vars.world.tile(tx, ty);
+                        if (tile != null) tiles.add(tileTerrainJson(tile, false));
+                    }
+                }
+                out.put("tiles", tiles);
+            }
+            if (includeBuildings) {
+                Jval buildings = Jval.newArray();
+                int count = 0;
+                boolean truncated = false;
+                for (Building building : Groups.build) {
+                    int bx = building.tileX();
+                    int by = building.tileY();
+                    if (bx >= x && by >= y && bx < x + w && by < y + h) {
+                        if (count >= 1000) {
+                            truncated = true;
+                            break;
+                        }
+                        buildings.add(buildingJson(building));
+                        count++;
+                    }
+                }
+                out.put("buildings", buildings);
+                out.put("buildingsTruncated", truncated);
+            }
+            if (includeUnits) {
+                Jval units = Jval.newArray();
+                int count = 0;
+                boolean truncated = false;
+                for (Unit unit : Groups.unit) {
+                    if (unit.dead) continue;
+                    float ux = tile(unit.x);
+                    float uy = tile(unit.y);
+                    if (ux >= x && uy >= y && ux <= x + w && uy <= y + h) {
+                        if (count >= 1000) {
+                            truncated = true;
+                            break;
+                        }
+                        units.add(unitJson(unit, true));
+                        count++;
+                    }
+                }
+                out.put("units", units);
+                out.put("unitsTruncated", truncated);
+            }
+            return out;
+        });
+    }
+
+    public Jval unitsJson(String teamName, int limit, int offset) throws ApiException {
+        return call(() -> {
+            Team filterTeam = null;
+            if (teamName != null && !teamName.isEmpty()) {
+                for (Team candidate : Team.baseTeams) {
+                    if (candidate.name.equalsIgnoreCase(teamName)) {
+                        filterTeam = candidate;
+                        break;
+                    }
+                }
+                if (filterTeam == null) {
+                    throw new ApiException(400, "bad_request", "Unknown team: " + teamName);
+                }
+            }
+            List<Jval> all = new ArrayList<>();
+            for (Unit unit : Groups.unit) {
+                if (unit.dead) continue;
+                if (filterTeam != null && unit.team != filterTeam) continue;
+                all.add(unitJson(unit, true));
+            }
+            int from = Math.max(0, Math.min(offset, all.size()));
+            int max = Math.max(1, Math.min(limit, 500));
+            int to = Math.min(all.size(), from + max);
+            Jval items = Jval.newArray();
+            for (int i = from; i < to; i++) items.add(all.get(i));
+            return Jval.newObject()
+                    .put("total", all.size())
+                    .put("offset", from)
+                    .put("limit", max)
+                    .put("count", to - from)
+                    .put("truncated", to < all.size())
+                    .put("units", items);
+        });
+    }
+
+    public Jval unitJsonById(int id) throws ApiException {
+        return call(() -> {
+            Unit unit = Groups.unit.getByID(id);
+            if (unit == null || unit.dead) throw new ApiException(404, "unit_not_found", "Unit not found");
+            return unitJson(unit, true);
+        });
+    }
+
+    public Jval buildingsJson(String teamName, int limit, int offset) throws ApiException {
+        return call(() -> {
+            Team filterTeam = null;
+            if (teamName != null && !teamName.isEmpty()) {
+                for (Team candidate : Team.baseTeams) {
+                    if (candidate.name.equalsIgnoreCase(teamName)) {
+                        filterTeam = candidate;
+                        break;
+                    }
+                }
+                if (filterTeam == null) {
+                    throw new ApiException(400, "bad_request", "Unknown team: " + teamName);
+                }
+            }
+            List<Jval> all = new ArrayList<>();
+            for (Building building : Groups.build) {
+                if (filterTeam != null && building.team != filterTeam) continue;
+                all.add(buildingJson(building));
+            }
+            int from = Math.max(0, Math.min(offset, all.size()));
+            int max = Math.max(1, Math.min(limit, 500));
+            int to = Math.min(all.size(), from + max);
+            Jval items = Jval.newArray();
+            for (int i = from; i < to; i++) items.add(all.get(i));
+            return Jval.newObject()
+                    .put("total", all.size())
+                    .put("offset", from)
+                    .put("limit", max)
+                    .put("count", to - from)
+                    .put("truncated", to < all.size())
+                    .put("buildings", items);
+        });
+    }
+
+    public Jval buildingJsonById(int id) throws ApiException {
+        return call(() -> {
+            Building building = Groups.build.getByID(id);
+            if (building == null) throw new ApiException(404, "building_not_found", "Building not found");
+            return buildingJson(building);
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Content catalog
+    // ------------------------------------------------------------------
+
+    public Jval contentList(String type, String query, int limit, int offset) throws ApiException {
+        return call(() -> {
+            String normalized = type == null ? "blocks" : type.toLowerCase();
+            UnlockableContent[] list;
+            switch (normalized) {
+                case "blocks":
+                case "block":
+                    list = Vars.content.blocks().toArray(Block.class);
+                    normalized = "blocks";
+                    break;
+                case "items":
+                case "item":
+                    list = Vars.content.items().toArray(Item.class);
+                    normalized = "items";
+                    break;
+                case "liquids":
+                case "liquid":
+                    list = Vars.content.liquids().toArray(Liquid.class);
+                    normalized = "liquids";
+                    break;
+                case "units":
+                case "unit":
+                    list = Vars.content.units().toArray(UnitType.class);
+                    normalized = "units";
+                    break;
+                default:
+                    throw new ApiException(400, "bad_request", "type must be blocks, items, liquids or units");
+            }
+            String needle = query == null ? "" : query.toLowerCase();
+            List<UnlockableContent> matched = new ArrayList<>();
+            for (UnlockableContent content : list) {
+                if (content == null) continue;
+                if (!needle.isEmpty()) {
+                    String name = content.name == null ? "" : content.name.toLowerCase();
+                    String localized = content.localizedName == null ? "" : content.localizedName.toLowerCase();
+                    if (!name.contains(needle) && !localized.contains(needle)) continue;
+                }
+                matched.add(content);
+            }
+            int from = Math.max(0, Math.min(offset, matched.size()));
+            int max = Math.max(1, Math.min(limit, 500));
+            int to = Math.min(matched.size(), from + max);
+            Jval items = Jval.newArray();
+            for (int i = from; i < to; i++) items.add(contentJson(matched.get(i), false));
+            return Jval.newObject()
+                    .put("type", normalized)
+                    .put("total", matched.size())
+                    .put("offset", from)
+                    .put("limit", max)
+                    .put("count", to - from)
+                    .put("truncated", to < matched.size())
+                    .put("items", items);
+        });
+    }
+
+    public Jval contentGet(String type, String name) throws ApiException {
+        return call(() -> {
+            UnlockableContent content = findContent(type, name);
+            if (content == null) throw new ApiException(404, "content_not_found", "Content not found: " + name);
+            return contentJson(content, true);
+        });
+    }
+
+    private static UnlockableContent findContent(String type, String name) {
+        if (type == null || name == null) return null;
+        switch (type.toLowerCase()) {
+            case "blocks":
+            case "block":
+                return Vars.content.block(name);
+            case "items":
+            case "item":
+                return Vars.content.item(name);
+            case "liquids":
+            case "liquid":
+                return Vars.content.liquid(name);
+            case "units":
+            case "unit":
+                return Vars.content.unit(name);
+            default:
+                return null;
+        }
+    }
+
+    private Jval contentJson(UnlockableContent content, boolean detail) {
+        Jval out = Jval.newObject()
+                .put("name", content.name)
+                .put("localizedName", content.localizedName == null ? "" : content.localizedName);
+        if (content instanceof Block) {
+            Block block = (Block) content;
+            out.put("kind", "block")
+                    .put("size", block.size)
+                    .put("health", block.health)
+                    .put("itemCapacity", block.itemCapacity)
+                    .put("liquidCapacity", round2(block.liquidCapacity))
+                    .put("buildTime", round2(block.buildTime))
+                    .put("category", block.category == null ? "" : block.category.name())
+                    .put("hasItems", block.hasItems)
+                    .put("hasLiquids", block.hasLiquids)
+                    .put("hasPower", block.hasPower)
+                    .put("consumesPower", block.consumesPower)
+                    .put("outputsPower", block.outputsPower)
+                    .put("configurable", block.configurable);
+            if (detail) {
+                Jval requirements = Jval.newArray();
+                if (block.requirements != null) {
+                    for (ItemStack stack : block.requirements) {
+                        if (stack == null || stack.item == null) continue;
+                        requirements.add(Jval.newObject()
+                                .put("item", stack.item.name)
+                                .put("amount", stack.amount));
+                    }
+                }
+                out.put("requirements", requirements);
+            }
+        } else if (content instanceof Item) {
+            Item item = (Item) content;
+            out.put("kind", "item")
+                    .put("color", colorHex(item.color))
+                    .put("hardness", item.hardness)
+                    .put("explosiveness", item.explosiveness)
+                    .put("flammability", item.flammability)
+                    .put("radioactivity", item.radioactivity);
+        } else if (content instanceof Liquid) {
+            Liquid liquid = (Liquid) content;
+            out.put("kind", "liquid")
+                    .put("color", colorHex(liquid.color))
+                    .put("gas", liquid.gas)
+                    .put("viscosity", liquid.viscosity)
+                    .put("temperature", liquid.temperature)
+                    .put("flammability", liquid.flammability)
+                    .put("heatCapacity", liquid.heatCapacity);
+        } else if (content instanceof UnitType) {
+            UnitType unit = (UnitType) content;
+            out.put("kind", "unit")
+                    .put("health", round2(unit.health))
+                    .put("speed", round2(unit.speed))
+                    .put("flying", unit.flying)
+                    .put("buildSpeed", round2(unit.buildSpeed))
+                    .put("buildRange", round2(unit.buildRange / (float) Vars.tilesize))
+                    .put("mineTier", unit.mineTier)
+                    .put("mineSpeed", round2(unit.mineSpeed))
+                    .put("itemCapacity", unit.itemCapacity)
+                    .put("playerControllable", unit.playerControllable);
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Actions / operations
+    // ------------------------------------------------------------------
+
+    private static final class Op {
+        final String id;
+        final String kind;
+        volatile String status = "running";
+        volatile float progress = 0f;
+        volatile String errorCode;
+        volatile String errorMessage;
+        volatile Jval data;
+        volatile Jval args;
+        final long createdAt = System.currentTimeMillis();
+        volatile long updatedAt = createdAt;
+        final long createdTick = currentTick();
+        volatile long timeoutTick = 0;
+        volatile float lastEmittedProgress = 0f;
+
+        // move
+        volatile float targetX;
+        volatile float targetY;
+        volatile float tolerance;
+        volatile float startDistance;
+        // build / deconstruct
+        volatile Block buildBlock;
+        volatile int buildX;
+        volatile int buildY;
+        volatile Jval targets;
+        // mine
+        volatile Tile mineTile;
+        volatile Item mineItem;
+        volatile int mineStartAmount;
+        volatile int mineTargetAmount;
+
+        Op(String id, String kind) {
+            this.id = id;
+            this.kind = kind;
+        }
+
+        Jval toJson() {
+            Jval out = Jval.newObject()
+                    .put("opId", id)
+                    .put("kind", kind)
+                    .put("status", status)
+                    .put("progress", round2(progress))
+                    .put("createdAt", createdAt)
+                    .put("updatedAt", updatedAt)
+                    .put("createdTick", createdTick);
+            if (errorCode != null) out.put("code", errorCode);
+            if (errorMessage != null) out.put("message", errorMessage);
+            if (data != null) out.put("data", data);
+            return out;
+        }
+    }
+
+    private static long currentTick() {
+        try {
+            return (long) Vars.state.tick;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private List<Op> snapshotOps() {
+        synchronized (ops) {
+            return new ArrayList<>(ops.values());
+        }
+    }
+
+    private static boolean isActive(Op op) {
+        return "running".equals(op.status) || "queued".equals(op.status);
+    }
+
+    public Jval actionsList() {
+        Jval array = Jval.newArray();
+        for (Op op : snapshotOps()) array.add(op.toJson());
+        return Jval.newObject().put("count", array.asArray().size).put("actions", array);
+    }
+
+    public Jval actionGet(String id) throws ApiException {
+        Op op = ops.get(id);
+        if (op == null) throw new ApiException(404, "op_not_found", "Operation not found: " + id);
+        return op.toJson();
+    }
+
+    public Jval actionCancel(String id) throws ApiException {
+        return call(() -> {
+            Op op = ops.get(id);
+            if (op == null) throw new ApiException(404, "op_not_found", "Operation not found: " + id);
+            if (!isActive(op)) throw new ApiException(409, "op_not_running", "Operation is not running");
+            stopOpWork(op);
+            finishOp(op, "cancelled", "cancelled", "Cancelled by client", op.data);
+            return op.toJson();
+        });
+    }
+
+    public Jval actionCreate(Jval request) throws ApiException {
+        return call(() -> createActionOnGameThread(request));
+    }
+
+    private Jval createActionOnGameThread(Jval request) throws Exception {
+        if (request == null || !request.isObject()) {
+            throw new ApiException(400, "bad_request", "Request body must be a JSON object");
+        }
+        String kind = request.getString("kind", "");
+        if (kind.isEmpty()) throw new ApiException(400, "bad_request", "Missing action kind");
+        switch (kind) {
+            case "pause":
+                requireGame();
+                Vars.state.set(GameState.State.paused);
+                return finishImmediate("pause", "paused", Jval.newObject().put("paused", true));
+            case "resume":
+                requireGame();
+                Vars.state.set(GameState.State.playing);
+                return finishImmediate("resume", "resumed", Jval.newObject().put("paused", false));
+            case "start_wave":
+                requireGame();
+                int nextWave = Vars.state.wave;
+                Vars.logic.runWave();
+                return finishImmediate("start_wave", "started", Jval.newObject().put("wave", nextWave));
+            case "move_to":
+                return createMove(request);
+            case "stop":
+                return createStop();
+            case "build":
+                return createBuild(request);
+            case "deconstruct":
+                return createDeconstruct(request);
+            case "mine":
+                return createMine(request);
+            default:
+                throw new ApiException(400, "unknown_action", "Unknown action kind: " + kind);
+        }
+    }
+
+    private void requireGame() throws ApiException {
+        if (!Vars.state.isGame()) throw new ApiException(409, "no_game", "No game is currently running");
+    }
+
+    private void requireAssistant() throws ApiException {
+        ensureAssistant();
+        if (assistant == null || assistant.dead || !assistant.isValid()) {
+            throw new ApiException(409, "no_assistant", "Assistant is not available (is a game with a core running?)");
+        }
+    }
+
+    private static float number(Jval request, String field) throws ApiException {
+        Jval value = request.get(field);
+        if (value == null || !value.isNumber()) {
+            throw new ApiException(400, "bad_request", "Missing numeric field: " + field);
+        }
+        return value.asFloat();
+    }
+
+    private static int integer(Jval request, String field) throws ApiException {
+        Jval value = request.get(field);
+        if (value == null || !value.isNumber()) {
+            throw new ApiException(400, "bad_request", "Missing numeric field: " + field);
+        }
+        return value.asInt();
+    }
+
+    private static String string(Jval request, String field) throws ApiException {
+        Jval value = request.get(field);
+        if (value == null || value.isNull()) {
+            throw new ApiException(400, "bad_request", "Missing field: " + field);
+        }
+        return value.asString();
+    }
+
+    private Op newOp(String kind, Jval request) {
+        String id = "op-" + opSeq.incrementAndGet();
+        Op op = new Op(id, kind);
+        op.args = request;
+        synchronized (ops) {
+            ops.put(id, op);
+            while (ops.size() > MAX_OPS) {
+                String oldest = ops.keySet().iterator().next();
+                ops.remove(oldest);
+            }
+        }
+        addEvent("op.created", Jval.newObject()
+                .put("opId", id)
+                .put("kind", kind)
+                .put("args", request == null ? Jval.newObject() : request));
+        return op;
+    }
+
+    private Jval finishImmediate(String kind, String eventType, Jval data) {
+        Jval request = Jval.newObject().put("kind", kind);
+        Op op = newOp(kind, request);
+        op.data = data;
+        finishOp(op, "done", null, null, data);
+        return op.toJson();
+    }
+
+    private Jval createMove(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        float x = number(request, "x");
+        float y = number(request, "y");
+        if (x < 0 || y < 0 || x > Vars.world.width() || y > Vars.world.height()) {
+            throw new ApiException(400, "out_of_bounds", "Target is outside the map");
+        }
+        float tolerance = request.has("tolerance") ? request.getFloat("tolerance", 0.75f) : 0.75f;
+        if (tolerance <= 0f) tolerance = 0.75f;
+        int timeoutTicks = request.has("timeoutTicks")
+                ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 600))) : 600;
+        for (Op other : snapshotOps()) {
+            if (isActive(other) && "move_to".equals(other.kind)) {
+                finishOp(other, "cancelled", "superseded", "Superseded by a newer move_to", other.data);
+            }
+        }
+        controller.setTarget(x * Vars.tilesize, y * Vars.tilesize);
+        Op op = newOp("move_to", request);
+        op.targetX = x;
+        op.targetY = y;
+        op.tolerance = tolerance;
+        op.startDistance = (float) Math.hypot(assistant.x - x * Vars.tilesize, assistant.y - y * Vars.tilesize);
+        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
+        op.data = Jval.newObject().put("x", x).put("y", y).put("tolerance", tolerance);
+        return op.toJson();
+    }
+
+    private Jval createStop() throws ApiException {
+        requireGame();
+        if (controller != null) controller.stop();
+        if (assistant != null) {
+            assistant.mineTile(null);
+            assistant.mineTimer(0f);
+        }
+        for (Op other : snapshotOps()) {
+            if (isActive(other) && ("move_to".equals(other.kind) || "mine".equals(other.kind))) {
+                finishOp(other, "cancelled", "stopped", "Cancelled by stop", other.data);
+            }
+        }
+        return finishImmediate("stop", "stopped", Jval.newObject());
+    }
+
+    private Jval createBuild(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        String blockName = string(request, "block");
+        int x = integer(request, "x");
+        int y = integer(request, "y");
+        int rotation = request.has("rotation") ? request.getInt("rotation", 0) : 0;
+        rotation = ((rotation % 4) + 4) % 4;
+        if (!inBounds(x, y)) throw new ApiException(400, "out_of_bounds", "Tile is outside the map");
+        Block block = Vars.content.block(blockName);
+        if (block == null) throw new ApiException(404, "block_not_found", "Unknown block: " + blockName);
+        Team team = assistant.team;
+        if (!Build.validPlace(block, team, x, y, rotation)) {
+            throw new ApiException(422, "invalid_placement", "Build.validPlace returned false at " + x + "," + y);
+        }
+        float distance = (float) Math.hypot(x * Vars.tilesize + 4f - assistant.x,
+                y * Vars.tilesize + 4f - assistant.y);
+        if (distance > assistant.type.buildRange) {
+            throw new ApiException(422, "out_of_range", "Target tile is outside buildRange");
+        }
+        if (!assistant.canBuild()) {
+            throw new ApiException(422, "cannot_build", "Assistant unit cannot build");
+        }
+        if (Vars.state.isCampaign() && !block.unlockedNowHost()) {
+            throw new ApiException(422, "block_locked", "Block is not unlocked in this campaign: " + blockName);
+        }
+        boolean infinite = Vars.state.rules.infiniteResources || team.rules().infiniteResources;
+        CoreBuild core = teamCore(team);
+        if (!infinite && block.requirements != null && block.requirements.length > 0) {
+            boolean enough = core != null && core.items != null && core.items.has(block.requirements);
+            if (!enough) {
+                throw new ApiException(422, "insufficient_resources", "Not enough resources in the core");
+            }
+        }
+        Object config = null;
+        if (request.has("config") && !request.get("config").isNull()) {
+            config = resolveConfig(request.get("config"));
+        }
+        BuildPlan plan = config == null
+                ? new BuildPlan(x, y, rotation, block)
+                : new BuildPlan(x, y, rotation, block, config);
+        assistant.updateBuilding(true);
+        assistant.addBuild(plan);
+        Op op = newOp("build", request);
+        op.buildBlock = block;
+        op.buildX = x;
+        op.buildY = y;
+        int timeoutTicks = request.has("timeoutTicks")
+                ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 1200))) : 1200;
+        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
+        op.data = Jval.newObject()
+                .put("block", block.name)
+                .put("x", x).put("y", y).put("rotation", rotation)
+                .put("queued", true).put("built", false)
+                .put("infiniteResources", infinite);
+        return op.toJson();
+    }
+
+    private Object resolveConfig(Jval value) {
+        if (value == null || value.isNull()) return null;
+        if (value.isString()) {
+            String name = value.asString();
+            Item item = Vars.content.item(name);
+            if (item != null) return item;
+            Liquid liquid = Vars.content.liquid(name);
+            if (liquid != null) return liquid;
+            Block block = Vars.content.block(name);
+            if (block != null) return block;
+            return name;
+        }
+        if (value.isNumber()) return value.asInt();
+        if (value.isBoolean()) return value.asBool();
+        return value.asString();
+    }
+
+    private Jval createDeconstruct(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        int x = integer(request, "x");
+        int y = integer(request, "y");
+        if (!inBounds(x, y)) throw new ApiException(400, "out_of_bounds", "Tile is outside the map");
+        Tile target = Vars.world.tile(x, y);
+        if (target == null || target.block() == Blocks.air) {
+            throw new ApiException(404, "building_not_found", "No building at " + x + "," + y);
+        }
+        if (target.build != null) {
+            x = target.build.tileX();
+            y = target.build.tileY();
+            target = Vars.world.tile(x, y);
+        }
+        if (!Build.validBreak(assistant.team, x, y)) {
+            throw new ApiException(422, "invalid_deconstruct", "Cannot deconstruct " + target.block().name + " at " + x + "," + y);
+        }
+        String blockName = target.block().name;
+        assistant.addBuild(new BuildPlan(x, y));
+        Op op = newOp("deconstruct", request);
+        int timeoutTicks = request.has("timeoutTicks")
+                ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 1200))) : 1200;
+        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
+        op.targets = Jval.newArray().add(Jval.newObject().put("x", x).put("y", y));
+        op.data = Jval.newObject().put("targets", op.targets).put("x", x).put("y", y).put("block", blockName);
+        return op.toJson();
+    }
+
+    private Jval createMine(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        int x = integer(request, "x");
+        int y = integer(request, "y");
+        if (!inBounds(x, y)) throw new ApiException(400, "out_of_bounds", "Tile is outside the map");
+        Tile target = Vars.world.tile(x, y);
+        if (target == null) throw new ApiException(404, "tile_not_found", "Tile not found");
+        Item drop = target.drop();
+        if (drop == null) throw new ApiException(422, "not_mineable", "Tile has no mineable item");
+        if (!assistant.canMine(drop)) {
+            throw new ApiException(422, "not_mineable", "Assistant cannot mine " + drop.name);
+        }
+        float distance = (float) Math.hypot(target.worldx() - assistant.x, target.worldy() - assistant.y);
+        if (distance > assistant.type.mineRange) {
+            throw new ApiException(422, "out_of_range", "Target tile is outside mineRange");
+        }
+        int until = request.has("untilAmount") ? Math.max(1, request.getInt("untilAmount", 1)) : 1;
+        int timeoutTicks = request.has("timeoutTicks")
+                ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 1200))) : 1200;
+        if (controller != null) controller.stop();
+        assistant.mineTile(target);
+        assistant.mineTimer(0f);
+        Op op = newOp("mine", request);
+        op.mineTile = target;
+        op.mineItem = drop;
+        op.mineStartAmount = assistant.stack == null ? 0 : assistant.stack.amount;
+        op.mineTargetAmount = until;
+        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
+        op.data = Jval.newObject().put("x", x).put("y", y).put("item", drop.name).put("untilAmount", until);
+        return op.toJson();
+    }
+
+    private void updateOps() {
+        long tick = currentTick();
+        for (Op op : snapshotOps()) {
+            if (!isActive(op)) continue;
+            try {
+                if (op.timeoutTick > 0 && tick >= op.timeoutTick && !"move_to".equals(op.kind)
+                        && !"build".equals(op.kind) && !"deconstruct".equals(op.kind) && !"mine".equals(op.kind)) {
+                    finishOp(op, "failed", "timeout", "Operation timed out", op.data);
+                }
+                switch (op.kind) {
+                    case "move_to":
+                        updateMove(op, tick);
+                        break;
+                    case "build":
+                        updateBuildOp(op, tick);
+                        break;
+                    case "deconstruct":
+                        updateDeconstruct(op, tick);
+                        break;
+                    case "mine":
+                        updateMine(op, tick);
+                        break;
+                    default:
+                        break;
+                }
+            } catch (Throwable error) {
+                Log.err("[minductor] op update failed: " + op.id, error);
+                finishOp(op, "failed", "internal_error", String.valueOf(error.getMessage()), op.data);
+            }
+        }
+    }
+
+    private void updateMove(Op op, long tick) {
+        if (assistant == null || assistant.dead || !assistant.isValid()) {
+            finishOp(op, "failed", "assistant_lost", "Assistant is no longer available", op.data);
+            return;
+        }
+        float targetPxX = op.targetX * Vars.tilesize;
+        float targetPxY = op.targetY * Vars.tilesize;
+        float distance = (float) Math.hypot(assistant.x - targetPxX, assistant.y - targetPxY);
+        if (distance <= op.tolerance * Vars.tilesize) {
+            if (controller != null) controller.stop();
+            finishOp(op, "done", null, null, Jval.newObject()
+                    .put("x", round2(tile(assistant.x)))
+                    .put("y", round2(tile(assistant.y)))
+                    .put("distance", round2(tile(distance))));
+            return;
+        }
+        if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+            if (controller != null) controller.stop();
+            finishOp(op, "failed", "timeout", "Move did not reach the target in time", op.data);
+            return;
+        }
+        if (op.startDistance > 0f) {
+            float progress = 1f - distance / op.startDistance;
+            emitProgress(op, Math.max(0f, Math.min(0.99f, progress)));
+        }
+    }
+
+    private BuildPlan findPlan(int x, int y, Block block) {
+        if (assistant == null) return null;
+        for (BuildPlan plan : assistant.plans()) {
+            if (plan.x == x && plan.y == y && (block == null || plan.block == block)) return plan;
+        }
+        return null;
+    }
+
+    private void updateBuildOp(Op op, long tick) {
+        if (op.buildBlock == null) return;
+        if (!inBounds(op.buildX, op.buildY)) {
+            finishOp(op, "failed", "out_of_bounds", "Build target is outside the map", op.data);
+            return;
+        }
+        Tile tile = Vars.world.tile(op.buildX, op.buildY);
+        if (tile != null && tile.block() == op.buildBlock) {
+            finishOp(op, "done", null, null, Jval.newObject()
+                    .put("block", op.buildBlock.name)
+                    .put("x", op.buildX).put("y", op.buildY)
+                    .put("queued", false).put("built", true));
+            return;
+        }
+        BuildPlan active = findPlan(op.buildX, op.buildY, op.buildBlock);
+        if (active != null) {
+            if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+                if (assistant != null) assistant.removeBuild(op.buildX, op.buildY, false);
+                finishOp(op, "failed", "timeout", "Build did not finish in time", op.data);
+                return;
+            }
+            emitProgress(op, Math.max(0f, Math.min(0.99f, active.progress)));
+            return;
+        }
+        // A construction site still counts as in progress.
+        if (tile != null && tile.block() != null && "construct".equals(tile.block().name)) {
+            emitProgress(op, 0.5f);
+            return;
+        }
+        if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+            finishOp(op, "failed", "timeout", "Build did not finish in time", op.data);
+            return;
+        }
+        boolean anyPlanNear = false;
+        if (assistant != null) {
+            for (BuildPlan plan : assistant.plans()) {
+                if (plan.x == op.buildX && plan.y == op.buildY) {
+                    anyPlanNear = true;
+                    break;
+                }
+            }
+        }
+        if (!anyPlanNear) {
+            finishOp(op, "failed", "build_dropped", "Build plan was dropped by the game", op.data);
+        }
+    }
+
+    private void updateDeconstruct(Op op, long tick) {
+        if (op.targets == null) return;
+        boolean remaining = false;
+        boolean dropped = false;
+        for (Jval target : op.targets.asArray()) {
+            int x = target.getInt("x", 0);
+            int y = target.getInt("y", 0);
+            if (!inBounds(x, y)) continue;
+            Tile tile = Vars.world.tile(x, y);
+            if (tile != null && tile.block() != Blocks.air) {
+                remaining = true;
+                if (findPlan(x, y, null) == null) {
+                    dropped = true;
+                    break;
+                }
+            }
+        }
+        if (dropped) {
+            finishOp(op, "failed", "deconstruct_dropped", "Deconstruct plan was dropped by the game", op.data);
+        } else if (!remaining) {
+            finishOp(op, "done", null, null, Jval.newObject()
+                    .put("deconstructed", true)
+                    .put("targets", op.targets));
+        } else if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+            finishOp(op, "failed", "timeout", "Deconstruct did not finish in time", op.data);
+        } else {
+            emitProgress(op, 0.5f);
+        }
+    }
+
+    private void updateMine(Op op, long tick) {
+        if (assistant == null || assistant.dead || !assistant.isValid()) {
+            finishOp(op, "failed", "assistant_lost", "Assistant is no longer available", op.data);
+            return;
+        }
+        if (assistant.mineTile != op.mineTile) {
+            finishOp(op, "failed", "target_gone", "Mining target was cleared or changed", op.data);
+            return;
+        }
+        int amount = (assistant.stack != null && assistant.stack.item == op.mineItem)
+                ? assistant.stack.amount : 0;
+        int mined = amount - op.mineStartAmount;
+        if (mined >= op.mineTargetAmount) {
+            assistant.mineTile(null);
+            finishOp(op, "done", null, null, Jval.newObject()
+                    .put("item", op.mineItem.name)
+                    .put("amount", mined));
+            return;
+        }
+        if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+            assistant.mineTile(null);
+            finishOp(op, "failed", "timeout", "Mining did not finish in time", op.data);
+            return;
+        }
+        emitProgress(op, Math.max(0f, Math.min(0.99f, (float) mined / (float) op.mineTargetAmount)));
+    }
+
+    private void emitProgress(Op op, float progress) {
+        op.progress = progress;
+        op.updatedAt = System.currentTimeMillis();
+        if (progress - op.lastEmittedProgress >= 0.15f && progress < 0.999f) {
+            op.lastEmittedProgress = progress;
+            addEvent("op.progress", Jval.newObject()
+                    .put("opId", op.id)
+                    .put("kind", op.kind)
+                    .put("progress", round2(progress)));
+        }
+    }
+
+    private void stopOpWork(Op op) {
+        switch (op.kind) {
+            case "move_to":
+                if (controller != null) controller.stop();
+                break;
+            case "mine":
+                if (assistant != null && assistant.mineTile == op.mineTile) {
+                    assistant.mineTile(null);
+                    assistant.mineTimer(0f);
+                }
+                break;
+            case "build":
+                if (assistant != null) assistant.removeBuild(op.buildX, op.buildY, false);
+                break;
+            case "deconstruct":
+                if (assistant != null && op.targets != null) {
+                    for (Jval target : op.targets.asArray()) {
+                        assistant.removeBuild(target.getInt("x", 0), target.getInt("y", 0), false);
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void finishOp(Op op, String status, String code, String message, Jval data) {
+        op.status = status;
+        op.updatedAt = System.currentTimeMillis();
+        if ("done".equals(status)) op.progress = 1f;
+        if (code != null) op.errorCode = code;
+        if (message != null) op.errorMessage = message;
+        if (data != null) op.data = data;
+        Jval event = Jval.newObject()
+                .put("opId", op.id)
+                .put("kind", op.kind)
+                .put("status", status)
+                .put("progress", round2(op.progress));
+        if (code != null) event.put("code", code);
+        if (message != null) event.put("message", message);
+        addEvent("op." + status, event);
+    }
+
+    // ------------------------------------------------------------------
+    // Events
+    // ------------------------------------------------------------------
+
+    private static final class Event {
+        final long seq;
+        final String type;
+        final Jval payload;
+        final String line;
+
+        Event(long seq, String type, Jval payload) {
+            this.seq = seq;
+            this.type = type;
+            this.payload = payload;
+            this.line = payload.toString(Jval.Jformat.plain);
+        }
+    }
+
+    private void addEvent(String type, Jval data) {
+        long seq;
+        Event event;
+        synchronized (eventLock) {
+            seq = ++eventSeq;
+            long tickValue = lastTick;
+            if (tickValue < 0) {
+                try {
+                    tickValue = (long) Vars.state.tick;
+                } catch (Throwable ignored) {
+                }
+            }
+            Jval payload = Jval.newObject()
+                    .put("seq", seq)
+                    .put("ts", System.currentTimeMillis())
+                    .put("tick", tickValue)
+                    .put("type", type)
+                    .put("data", data == null ? Jval.newObject() : data);
+            event = new Event(seq, type, payload);
+            events.add(event);
+            while (events.size() > MAX_EVENTS) {
+                events.remove(0);
+            }
+            oldestEventSeq = events.get(0).seq;
+            eventLock.notifyAll();
+        }
+    }
+
+    private static Set<String> parseTypes(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        Set<String> result = new HashSet<>();
+        for (String part : raw.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) result.add(trimmed);
+        }
+        return result.isEmpty() ? null : result;
+    }
+
+    private static boolean matches(Set<String> types, String type) {
+        if (types == null) return true;
+        for (String pattern : types) {
+            if (pattern.equals("*") || pattern.equals(type)) return true;
+            if (pattern.endsWith("*") && type.startsWith(pattern.substring(0, pattern.length() - 1))) return true;
+        }
+        return false;
+    }
+
+    public long latestSeq() {
+        synchronized (eventLock) {
+            return eventSeq;
+        }
+    }
+
+    public Jval eventsBatch(long since, String typesRaw, long timeoutMs, int maxEvents) {
+        Set<String> types = parseTypes(typesRaw);
+        int max = Math.max(1, Math.min(maxEvents <= 0 ? 100 : maxEvents, 500));
+        long deadline = System.currentTimeMillis() + Math.max(0, Math.min(timeoutMs, 30000));
+        synchronized (eventLock) {
+            long cursor = since < 0 ? eventSeq : since;
+            while (true) {
+                List<Event> matched = new ArrayList<>();
+                for (Event event : events) {
+                    if (event.seq > cursor && matches(types, event.type)) {
+                        matched.add(event);
+                        if (matched.size() > max) break;
+                    }
+                }
+                long now = System.currentTimeMillis();
+                if (!matched.isEmpty() || now >= deadline) {
+                    Jval array = Jval.newArray();
+                    int limit = Math.min(matched.size(), max);
+                    for (int i = 0; i < limit; i++) array.add(matched.get(i).payload);
+                    long oldest = oldestEventSeq;
+                    boolean gap = oldest > 0 && cursor < oldest - 1;
+                    return Jval.newObject()
+                            .put("latestSeq", eventSeq)
+                            .put("oldestSeq", oldest)
+                            .put("since", cursor)
+                            .put("gap", gap)
+                            .put("count", limit)
+                            .put("more", matched.size() > max)
+                            .put("events", array);
+                }
+                try {
+                    eventLock.wait(Math.max(1L, Math.min(deadline - now, 1000L)));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return Jval.newObject()
+                            .put("latestSeq", eventSeq)
+                            .put("oldestSeq", oldestEventSeq)
+                            .put("since", cursor)
+                            .put("gap", false)
+                            .put("count", 0)
+                            .put("more", false)
+                            .put("events", Jval.newArray());
+                }
+            }
+        }
+    }
+
+    /**
+     * Streams NDJSON events for an HTTP exchange. The output stream is closed by the caller.
+     */
+    public void streamEvents(java.io.OutputStream out, long since, String typesRaw,
+                             long heartbeatMs, long maxMillis) throws IOException {
+        Set<String> types = parseTypes(typesRaw);
+        java.io.BufferedWriter writer = new java.io.BufferedWriter(
+                new java.io.OutputStreamWriter(out, StandardCharsets.UTF_8));
+        long cursor;
+        boolean gapSent = false;
+        long lastWrite = System.currentTimeMillis();
+        long started = lastWrite;
+        synchronized (eventLock) {
+            cursor = since < 0 ? eventSeq : since;
+        }
+        try {
+            while (true) {
+                List<Event> batch = new ArrayList<>();
+                long latest;
+                long oldest;
+                synchronized (eventLock) {
+                    for (Event event : events) {
+                        if (event.seq > cursor && matches(types, event.type)) batch.add(event);
+                    }
+                    latest = eventSeq;
+                    oldest = oldestEventSeq;
+                }
+                if (!gapSent && oldest > 0 && cursor < oldest - 1) {
+                    Jval gap = Jval.newObject()
+                            .put("seq", oldest - 1)
+                            .put("ts", System.currentTimeMillis())
+                            .put("tick", lastTick)
+                            .put("type", "stream.gap")
+                            .put("data", Jval.newObject()
+                                    .put("oldestSeq", oldest)
+                                    .put("requestedSince", cursor));
+                    writer.write(gap.toString(Jval.Jformat.plain));
+                    writer.write('\n');
+                    writer.flush();
+                    cursor = oldest - 1;
+                    gapSent = true;
+                    lastWrite = System.currentTimeMillis();
+                    continue;
+                }
+                if (!batch.isEmpty()) {
+                    for (Event event : batch) {
+                        if (event.seq <= cursor) continue;
+                        writer.write(event.line);
+                        writer.write('\n');
+                        cursor = event.seq;
+                    }
+                    writer.flush();
+                    lastWrite = System.currentTimeMillis();
+                    continue;
+                }
+                if (cursor < latest) cursor = latest;
+                long now = System.currentTimeMillis();
+                if (maxMillis > 0 && now - started >= maxMillis) return;
+                if (heartbeatMs > 0 && now - lastWrite >= heartbeatMs) {
+                    Jval heartbeat = Jval.newObject()
+                            .put("seq", latest)
+                            .put("ts", now)
+                            .put("tick", lastTick)
+                            .put("type", "heartbeat")
+                            .put("data", Jval.newObject());
+                    writer.write(heartbeat.toString(Jval.Jformat.plain));
+                    writer.write('\n');
+                    writer.flush();
+                    lastWrite = now;
+                }
+                long waitMs = 500;
+                if (heartbeatMs > 0) waitMs = Math.min(waitMs, Math.max(1, heartbeatMs - (System.currentTimeMillis() - lastWrite)));
+                if (maxMillis > 0) waitMs = Math.min(waitMs, Math.max(1, maxMillis - (System.currentTimeMillis() - started)));
+                synchronized (eventLock) {
+                    boolean hasNew = false;
+                    for (Event event : events) {
+                        if (event.seq > cursor && matches(types, event.type)) {
+                            hasNew = true;
+                            break;
+                        }
+                    }
+                    if (!hasNew) eventLock.wait(Math.max(1, waitMs));
+                }
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}

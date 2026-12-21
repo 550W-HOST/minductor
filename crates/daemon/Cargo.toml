@@ -1,0 +1,6 @@
+[package]
+name = "minductor-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

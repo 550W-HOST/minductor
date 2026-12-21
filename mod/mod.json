@@ -1,0 +1,11 @@
+{
+  "name": "minductor",
+  "displayName": "Minductor",
+  "author": "minductor",
+  "description": "Agent control plane bridge for Mindustry: local HTTP API and event stream.",
+  "version": "0.1.0",
+  "minGameVersion": "160",
+  "main": "minductor.MinductorMod",
+  "hidden": true,
+  "java": true
+}
