@@ -67,8 +67,12 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 | `GET /v1/content/{type}/{name}` | 内容详情（block 额外含 requirements/尺寸/能力标志等） |
 | `GET /v1/units?team=&limit=&offset=` | 存活单位分页 |
 | `GET /v1/units/{id}` | 单个单位 |
-| `GET /v1/buildings?team=&limit=&offset=` | 建筑分页 |
+| `GET /v1/buildings?team=&limit=&offset=` | 建筑分页（遍历 TeamData，包含刚建造的 sorter/conveyor 等全部建筑） |
 | `GET /v1/buildings/{id}` | 单个建筑 |
+| `GET /v1/logic/processors` | 逻辑处理器列表（id/block/坐标/team/codeLength/instructions/links/tag） |
+| `GET /v1/logic/processors/{id}` | 处理器详情：code、linkList、variables（最多 128 个运行时 LVar） |
+| `POST /v1/logic/processors/{id}/code` | `{code}`：先用 LAssembler 解析/组装校验（拒绝 InvalidStatement），再 `updateCode` 写入 |
+| `POST /v1/logic/validate` | `{code, privileged?}`：仅编译校验，返回 `{valid, instructions}` 或 `{valid:false, code, error}` |
 
 约束：area 的 `w,h > 0` 且必须在地图内，`w*h <= 32768`（`MAX_AREA_TILES`）；tile 越界返回 404；游戏线程等待超时返回 503 `game_timeout`。
 
@@ -76,11 +80,20 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 
 `POST /v1/actions` 接收平铺 JSON `{kind, ...args}`，返回 op JSON。支持的 kind：
 
-- `move_to {x, y, tolerance?, timeoutTicks?}`：坐标为 tile 单位浮点数；会取消先前运行中的 move_to（`superseded`）。
-- `stop`：停止控制器、清除 mining、取消运行中的 move_to/mine。
+- `move_to {x, y, tolerance?, timeoutTicks?}`：坐标为 tile 单位浮点数；会取消先前运行中的 move_to/attack/follow（`superseded`）。
+- `stop`：停止控制器、清除 mining/攻击/跟随、取消运行中的 move_to/follow/attack/mine。
 - `mine {x, y, untilAmount?, timeoutTicks?}`：整数 tile 坐标，校验可采掘/范围。
 - `build {block, x, y, rotation?, config?, timeoutTicks?}`：校验合法放置、范围、可建造、资源/解锁；创建 BuildPlan。
 - `deconstruct {x, y, timeoutTicks?}`：校验可拆除，定位建筑 origin。
+- `attack {unitId?|buildingId?|x,y, timeoutTicks?}`：拒绝攻击己方单位/建筑；目标被摧毁时 op done，位置攻击在 timeout 后 done，其他超时 failed（`timeout`）。
+- `follow {unitId, distance?, timeoutTicks?}`：跟随目标直到取消/目标消失（`target_gone`）或超时；0 表示无超时。
+- `configure {buildingId?|x,y, config}`：要求 configurable 且距离在 buildRange+2 tiles 内；config 可为 item/liquid/block 名、数字、布尔或字符串；调用 `building.configured(assistant, value)`。
+- `withdraw {item, amount?, buildingId?|x,y?}`（默认 team core）：检查库存/助手 item 容量（单物品类型），从建筑移除并写入 `assistant.stack`。
+- `deposit {amount?, buildingId?|x,y?}`（默认 team core）：检查携带量与目标容量，写入 `building.items` 并更新 `assistant.stack`。
+- `command_units {command, x?, y?, unitIds?, team?}`：操纵 team 单位（默认排除 assistant/player，可指定 unitIds/team）；命令 move/stop/repair/rebuild/mine/assist，转换为 `CommandAI` 并通过 `UnitCommand`/`commandPosition` 下发。
+- `set_stance {stance, unitIds?, team?}`：holdPosition/stop/holdFire/pursueTarget/patrol/ram/boost/mineAuto，通过 `CommandAI.setStance` 应用。
+- `respawn {coreId?}`：移除旧 assistant 并在指定/默认 core（需 allowSpawn）生成新 body；相关运动/战斗/mine op 标记 `assistant_respawned`。
+- `give {item, amount?}`、`spawn_unit {type?, team?, x?, y?, count?}`：仅当服务器环境变量 `MINDUCTOR_ENABLE_DEBUG=1` 时允许；单位生成使用 AIController，默认 crux dagger。
 - `pause` / `resume` / `start_wave`：立即完成。
 
 `GET /v1/actions`、`GET /v1/actions/{id}`、`POST /v1/actions/{id}/cancel` 用于列表、轮询、取消。错误状态码：400 参数类、404 不存在、409/422 游戏规则/状态类、503 游戏线程超时。
@@ -170,10 +183,11 @@ profile 定义允许的分类集合：
 
 - `core` = session, game, events
 - `builder` = core + world, entity, content, action, view
-- `commander` 暂同 builder
-- `logic` = core + world, content, logic, schematic
+- `commander` = core + world, entity, content, action, military, view
+- `logic` = core + world, content, logic, schematic（schematic 预留）
 - `vision` = core + world, view
-- `full` / `admin` = 全部分类
+- `full` = session, game, world, entity, content, action, military, events, view, logic, schematic
+- `admin` = full + debug
 
 过滤公式：
 
@@ -207,9 +221,23 @@ allowed(tool) = profile_allows(category)
 | `action.deconstruct` | action | write | `{x,y,timeoutTicks?}` |
 | `action.mine` | action | write | `{x,y,untilAmount?,timeoutTicks?}` |
 | `action.stop` | action | write | 停止助手 |
+| `action.configure` | action | write | `{buildingId?\|x,y, config}` |
+| `action.withdraw` | action | write | `{item, amount?, buildingId?\|x,y?}` |
+| `action.deposit` | action | write | `{amount?, buildingId?\|x,y?}` |
+| `action.respawn` | action | write | `{coreId?}` |
 | `action.get` | action | read | `{opId\|op_id}` |
 | `action.cancel` | action | write | `{opId\|op_id}` |
 | `action.list` | action | read | 最近操作 |
+| `military.attack` | military | write | `{unitId?\|buildingId?\|x,y, timeoutTicks?}` |
+| `military.follow` | military | write | `{unitId, distance?, timeoutTicks?}` |
+| `military.command_units` | military | write | `{command, x?,y?,unitIds?,team?}` |
+| `military.set_stance` | military | write | `{stance, unitIds?,team?}` |
+| `logic.list_processors` | logic | read | 处理器列表 |
+| `logic.get_processor` | logic | read | `{id}` → code/links/variables |
+| `logic.set_code` | logic | write | `{id, code}` |
+| `logic.validate_mlog` | logic | read | `{code, privileged?}` |
+| `debug.give` | debug | admin | `{item, amount?}`（需 MINDUCTOR_ENABLE_DEBUG=1） |
+| `debug.spawn_unit` | debug | admin | `{type?,team?,x?,y?,count?}`（需 MINDUCTOR_ENABLE_DEBUG=1） |
 | `events.watch` | events | read | `since?,types?(string\|array),timeoutMs?,max?` |
 | `view.render_map` | view | read | `x?,y?,w?,h?,scale?,format?,grid?,highlightAssistant?` |
 | `view.get_frame` | view | read | 501 unsupported（headless） |
@@ -267,18 +295,28 @@ allowed(tool) = profile_allows(category)
 - 结果 content 文本包含 `result.text` + `data` 的紧凑 JSON（有 data 时）；存在 image 时追加 `{type:"image",data,mimeType}`。
 - stdout 只输出协议 JSON，所有日志写 stderr。
 
-## 9. 安全模型
+## 9. TUI 调试控制台
+
+`minductor tui [--refresh-ms 100..5000] [--width N] [--height N]` 基于 ratatui + crossterm，代码位于 `crates/cli/src/tui/{mod.rs,core.rs,ui.rs}`，仅依赖 daemon HTTP/Tool API，不直接访问 mod。
+
+- **布局**：Header（daemon/mod 状态、地图/模式/wave/tick/team、paused、assistant 与资源摘要）+ 地图面板 + Sidebar（`Details`/`Actions`/`Events`/`Tools`/`Help`）+ Footer（快捷键、stream 状态、tools/ops/events 计数）；窄屏自动纵向堆叠。
+- **地图**：由 `game.get_state` + `world.query_area` 周期刷新；地形配色、矿点、静态墙、建筑分类符号与队伍色、core 双层高亮、单位 `@●◆`、光标反显、图例；支持光标推边平移与视口缩放。
+- **异步事件循环**：输入线程 + refresh worker（单飞+待刷新；请求超时）+ 事件流后台任务（`/v1/stream`，since 游标、指数退避重连）+ 写操作/工具调用/渲染后台任务；写操作结果通过 Toast/Output 浮层展示，不会阻塞 UI 渲染。
+- **交互**：方向键/WASD 移动光标、`+/-`/PgUp/PgDn 缩放、`g`/`c` 居中 assistant/core、Tab/Shift-Tab/1..5 切面板、`j/k` 列表滚动、`:`/`/` 工具搜索面板（实时评分过滤、预填/编辑 JSON 参数、调用并显示结果）、`m/b/x/i` 快捷动作、`p` 暂停恢复、`n` 起波确认、`s` 调用 `view.render_map` 保存 PNG/SVG/ASCII 到 `.minductor/artifacts/`、`?` Help、`q`/Ctrl-C 退出。
+- **健壮性**：终端 Drop/panic hook 恢复 alternate screen/raw mode；非 TTY 报错非零退出；终端尺寸变化与小屏不 panic；单元测试使用 ratatui `TestBackend` 覆盖布局/配色/文本输入/事件过滤/光标平移缩放/panel 流程 9 项，`scripts/e2e.py` 通过 PTY 做真实启动与 `q` 退出冒烟。
+
+## 10. 安全模型
 
 - 默认只监听 loopback；token 随机生成、文件权限 `0600`、父目录 `0700`；所有端点强制 Bearer 鉴权（常量时间比较）。
-- profile/include/exclude 是权限边界而非仅 UI 提示：列表与调用都会校验；写工具标注 `risk=write`，`admin` 保留给未来危险操作。
+- profile/include/exclude 是权限边界而非仅 UI 提示：列表与调用都会校验；写工具标注 `risk=write`，`admin` 保留给危险/调试操作；`debug.*` 额外要求 mod 侧 `MINDUCTOR_ENABLE_DEBUG=1`，默认拒绝并返回 403 `debug_disabled`。
 - daemon 不执行任意游戏代码，只转发白名单动作；mod 对坐标、范围、资源、解锁、放置合法性做游戏侧校验。
 - 风险点与缓解：loopback 上的其他本机进程若可读 discovery 即可获得 token，因此依赖用户目录权限；未来可加入按工具审批/速率限制/只读模式。
 
-## 10. 路线图
+## 11. 路线图
 
-- **mlog / schematic**：解析 Mindustry 蓝图、提供 schematic 查询与差异对比工具（`logic` 分类预留）。
+- **schematic / 蓝图**：解析 Mindustry 蓝图、提供 schematic 查询、放置与差异对比工具（`schematic` 分类预留）。
 - **桌面真实帧**：`view.get_frame` 接入桌面 mod 的帧捕获（headless 下保持 unsupported 明确报错）。
 - **Streamable HTTP**：在 stdio 之外提供 HTTP MCP 传输与多会话。
 - **多游戏会话**：daemon 同时管理多个 bridge discovery，按 session 路由。
 - **编排器**：组合动作（移动到 → 建造队列 → 等待事件）与失败重试策略。
-- **mlog 逻辑与监控**：读取 processor 代码、变量、显示面板；提供告警/触发器。
+- **mlog 进阶**：读写 memory cell / display、处理器链接可视化、代码模板与错误定位。

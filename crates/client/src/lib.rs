@@ -1,10 +1,10 @@
 //! HTTP clients for the Mindustry mod bridge and minductor daemon.
 
 use minductor_protocol::{
-    default_bridge_discovery, default_daemon_discovery, daemon_log_path, ApiErrorBody,
+    daemon_log_path, default_bridge_discovery, default_daemon_discovery, ApiErrorBody,
     BridgeDiscovery, DaemonDiscovery, ModErrorBody, ToolCallRequest, ToolResult,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -105,7 +105,13 @@ async fn decode_response(resp: reqwest::Response) -> Result<Value, ClientError> 
         return Err(parse_error(status.as_u16(), &text));
     }
     serde_json::from_slice(&bytes).map_err(|e| {
-        ClientError::Parse(format!("invalid JSON response: {e}: {}", String::from_utf8_lossy(&bytes).chars().take(300).collect::<String>()))
+        ClientError::Parse(format!(
+            "invalid JSON response: {e}: {}",
+            String::from_utf8_lossy(&bytes)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        ))
     })
 }
 
@@ -142,7 +148,13 @@ impl ModClient {
             .build()?;
         let base_url = discovery.base_url();
         let token = discovery.token.clone();
-        Ok(Self { discovery, base_url, token, http, stream_http })
+        Ok(Self {
+            discovery,
+            base_url,
+            token,
+            http,
+            stream_http,
+        })
     }
 
     fn auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -179,8 +191,10 @@ impl ModClient {
         self.get("/v1/state", &[]).await
     }
     pub async fn tile(&self, x: i32, y: i32) -> Result<Value, ClientError> {
-        self.get("/v1/tile", &[("x", x.to_string()), ("y", y.to_string())]).await
+        self.get("/v1/tile", &[("x", x.to_string()), ("y", y.to_string())])
+            .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn area(
         &self,
         x: i32,
@@ -224,7 +238,11 @@ impl ModClient {
         .await
     }
     pub async fn content_get(&self, content_type: &str, name: &str) -> Result<Value, ClientError> {
-        self.get(&format!("/v1/content/{}/{}", enc(content_type), enc(name)), &[]).await
+        self.get(
+            &format!("/v1/content/{}/{}", enc(content_type), enc(name)),
+            &[],
+        )
+        .await
     }
     pub async fn units(&self, team: &str, limit: i64, offset: i64) -> Result<Value, ClientError> {
         let mut q = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
@@ -236,7 +254,12 @@ impl ModClient {
     pub async fn unit(&self, id: i64) -> Result<Value, ClientError> {
         self.get(&format!("/v1/units/{id}"), &[]).await
     }
-    pub async fn buildings(&self, team: &str, limit: i64, offset: i64) -> Result<Value, ClientError> {
+    pub async fn buildings(
+        &self,
+        team: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Value, ClientError> {
         let mut q = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
         if !team.is_empty() {
             q.push(("team", team.to_string()));
@@ -256,7 +279,28 @@ impl ModClient {
         self.get(&format!("/v1/actions/{}", enc(id)), &[]).await
     }
     pub async fn action_cancel(&self, id: &str) -> Result<Value, ClientError> {
-        self.post(&format!("/v1/actions/{}/cancel", enc(id)), None).await
+        self.post(&format!("/v1/actions/{}/cancel", enc(id)), None)
+            .await
+    }
+    pub async fn logic_processors(&self) -> Result<Value, ClientError> {
+        self.get("/v1/logic/processors", &[]).await
+    }
+    pub async fn logic_processor(&self, id: i64) -> Result<Value, ClientError> {
+        self.get(&format!("/v1/logic/processors/{id}"), &[]).await
+    }
+    pub async fn logic_set_code(&self, id: i64, code: &str) -> Result<Value, ClientError> {
+        self.post(
+            &format!("/v1/logic/processors/{id}/code"),
+            Some(&json!({"code": code})),
+        )
+        .await
+    }
+    pub async fn logic_validate(&self, code: &str, privileged: bool) -> Result<Value, ClientError> {
+        self.post(
+            "/v1/logic/validate",
+            Some(&json!({"code": code, "privileged": privileged})),
+        )
+        .await
     }
     pub async fn events(
         &self,
@@ -296,7 +340,11 @@ impl ModClient {
         }
         let url = format!("{}/v1/stream", self.base_url);
         let qref: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let resp = self.auth(self.stream_http.get(url)).query(&qref).send().await?;
+        let resp = self
+            .auth(self.stream_http.get(url))
+            .query(&qref)
+            .send()
+            .await?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -339,7 +387,13 @@ impl DaemonClient {
             .build()?;
         let base_url = discovery.base_url();
         let token = discovery.token.clone();
-        Ok(Self { discovery, base_url, token, http, stream_http })
+        Ok(Self {
+            discovery,
+            base_url,
+            token,
+            http,
+            stream_http,
+        })
     }
 
     fn auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -415,7 +469,8 @@ impl DaemonClient {
         let url = format!("{}/v1/tools/call", self.base_url);
         let resp = self.auth(self.http.post(url)).json(req).send().await?;
         let value = decode_response(resp).await?;
-        serde_json::from_value(value).map_err(|e| ClientError::Parse(format!("invalid ToolResult: {e}")))
+        serde_json::from_value(value)
+            .map_err(|e| ClientError::Parse(format!("invalid ToolResult: {e}")))
     }
 
     pub async fn events(
@@ -455,7 +510,11 @@ impl DaemonClient {
         }
         let url = format!("{}/v1/stream", self.base_url);
         let qref: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let resp = self.auth(self.stream_http.get(url)).query(&qref).send().await?;
+        let resp = self
+            .auth(self.stream_http.get(url))
+            .query(&qref)
+            .send()
+            .await?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -510,9 +569,9 @@ pub async fn ensure_daemon() -> Result<DaemonClient, ClientError> {
     }
 
     let bin = resolve_daemon_bin().ok_or_else(|| {
-        ClientError::Discovery(format!(
-            "minductord binary not found (set MINDUCTOR_DAEMON_BIN or build workspace)"
-        ))
+        ClientError::Discovery(
+            "minductord binary not found (set MINDUCTOR_DAEMON_BIN or build workspace)".to_string(),
+        )
     })?;
     let log_path = daemon_log_path();
     if let Some(parent) = log_path.parent() {
@@ -522,7 +581,12 @@ pub async fn ensure_daemon() -> Result<DaemonClient, ClientError> {
         .create(true)
         .append(true)
         .open(&log_path)
-        .map_err(|e| ClientError::Io(format!("cannot open daemon log {}: {e}", log_path.display())))?;
+        .map_err(|e| {
+            ClientError::Io(format!(
+                "cannot open daemon log {}: {e}",
+                log_path.display()
+            ))
+        })?;
     let log_err = log
         .try_clone()
         .map_err(|e| ClientError::Io(format!("cannot clone log handle: {e}")))?;
@@ -541,19 +605,17 @@ pub async fn ensure_daemon() -> Result<DaemonClient, ClientError> {
     let mut child = child;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
-        if let Ok(status) = child.try_wait() {
-            if let Some(status) = status {
-                // One last discovery check in case another instance won the race.
-                if let Ok(client) = DaemonClient::from_discovery(&disc_path) {
-                    if client.health().await.is_ok() {
-                        return Ok(client);
-                    }
+        if let Ok(Some(status)) = child.try_wait() {
+            // One last discovery check in case another instance won the race.
+            if let Ok(client) = DaemonClient::from_discovery(&disc_path) {
+                if client.health().await.is_ok() {
+                    return Ok(client);
                 }
-                return Err(ClientError::Io(format!(
-                    "daemon exited early with {status} (log: {})",
-                    log_path.display()
-                )));
             }
+            return Err(ClientError::Io(format!(
+                "daemon exited early with {status} (log: {})",
+                log_path.display()
+            )));
         }
         if let Ok(client) = DaemonClient::from_discovery(&disc_path) {
             if let Ok(v) = client.health().await {

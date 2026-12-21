@@ -1,8 +1,8 @@
 //! Schematic renderer for Mindustry world snapshots.
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use std::collections::HashSet;
+use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -115,7 +115,11 @@ fn default_true() -> bool {
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { scale: 12, grid: false, highlight_assistant: true }
+        Self {
+            scale: 12,
+            grid: false,
+            highlight_assistant: true,
+        }
     }
 }
 
@@ -135,10 +139,14 @@ pub fn dimensions(area: &AreaSnapshot, opts: &RenderOptions) -> (u32, u32) {
 
 fn validate(area: &AreaSnapshot, opts: &RenderOptions) -> Result<u32, RenderError> {
     if area.w <= 0 || area.h <= 0 {
-        return Err(RenderError::Invalid("area width and height must be positive".into()));
+        return Err(RenderError::Invalid(
+            "area width and height must be positive".into(),
+        ));
     }
     if area.w > 400 || area.h > 400 {
-        return Err(RenderError::Invalid("area width/height must not exceed 400 tiles".into()));
+        return Err(RenderError::Invalid(
+            "area width/height must not exceed 400 tiles".into(),
+        ));
     }
     let scale = opts.scale.clamp(4, 32);
     let pw = area.w as u64 * scale as u64;
@@ -168,7 +176,7 @@ fn hash_str(s: &str) -> u64 {
 
 fn hash_color(s: &str) -> Rgb {
     let h = hash_str(s);
-    let r = 60 + ((h >> 0) & 0x7f) as u8;
+    let r = 60 + (h & 0x7f) as u8;
     let g = 60 + ((h >> 8) & 0x7f) as u8;
     let b = 60 + ((h >> 16) & 0x7f) as u8;
     (r, g, b)
@@ -518,7 +526,13 @@ pub fn render_png(area: &AreaSnapshot, opts: &RenderOptions) -> Result<Vec<u8>, 
         canvas.rect(px, py, bw, bh, fill);
         canvas.border(px, py, bw, bh, tc);
         if core {
-            canvas.border(px + 2, py + 2, bw - 4, bh - 4, mix(tc, (255, 255, 255), 0.5));
+            canvas.border(
+                px + 2,
+                py + 2,
+                bw - 4,
+                bh - 4,
+                mix(tc, (255, 255, 255), 0.5),
+            );
         }
         if b.max_health > 0.0 && b.health < b.max_health {
             let ratio = (b.health / b.max_health).clamp(0.0, 1.0);
@@ -527,7 +541,13 @@ pub fn render_png(area: &AreaSnapshot, opts: &RenderOptions) -> Result<Vec<u8>, 
             let bx = px + 1;
             let by = py + 1;
             canvas.rect(bx, by, bar_w, bar_h, (32, 32, 32));
-            canvas.rect(bx, by, ((bar_w as f32 * ratio).round() as i32).max(0), bar_h, (80, 220, 100));
+            canvas.rect(
+                bx,
+                by,
+                ((bar_w as f32 * ratio).round() as i32).max(0),
+                bar_h,
+                (80, 220, 100),
+            );
         }
     }
 
@@ -561,7 +581,13 @@ pub fn render_png(area: &AreaSnapshot, opts: &RenderOptions) -> Result<Vec<u8>, 
             let bx = (cx.round() as i32) - bar_w / 2;
             let by = (cy.round() as i32) - (r.ceil() as i32) - bar_h - 1;
             canvas.rect(bx, by, bar_w, bar_h, (32, 32, 32));
-            canvas.rect(bx, by, ((bar_w as f32 * ratio).round() as i32).max(0), bar_h, (80, 220, 100));
+            canvas.rect(
+                bx,
+                by,
+                ((bar_w as f32 * ratio).round() as i32).max(0),
+                bar_h,
+                (80, 220, 100),
+            );
         }
     }
 
@@ -630,7 +656,9 @@ pub fn render_svg(area: &AreaSnapshot, opts: &RenderOptions) -> Result<String, R
     svg.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{pw}\" height=\"{ph}\" viewBox=\"0 0 {pw} {ph}\">\n"
     ));
-    svg.push_str(&format!("<rect x=\"0\" y=\"0\" width=\"{pw}\" height=\"{ph}\" fill=\"#101418\"/>\n"));
+    svg.push_str(&format!(
+        "<rect x=\"0\" y=\"0\" width=\"{pw}\" height=\"{ph}\" fill=\"#101418\"/>\n"
+    ));
 
     for tile in &area.tiles {
         let tx = tile.x - area.x;
@@ -822,10 +850,14 @@ pub fn render_svg(area: &AreaSnapshot, opts: &RenderOptions) -> Result<String, R
 /// Render a compact ASCII schematic.
 pub fn render_ascii(area: &AreaSnapshot, _opts: &RenderOptions) -> Result<String, RenderError> {
     if area.w <= 0 || area.h <= 0 {
-        return Err(RenderError::Invalid("area width and height must be positive".into()));
+        return Err(RenderError::Invalid(
+            "area width and height must be positive".into(),
+        ));
     }
     if area.w > 400 || area.h > 400 {
-        return Err(RenderError::Invalid("area width/height must not exceed 400 tiles".into()));
+        return Err(RenderError::Invalid(
+            "area width/height must not exceed 400 tiles".into(),
+        ));
     }
     let w = area.w as usize;
     let h = area.h as usize;
@@ -950,11 +982,22 @@ mod tests {
 
     #[test]
     fn dimensions_clamps_scale() {
-        let area = AreaSnapshot { x: 0, y: 0, w: 10, h: 5, ..Default::default() };
-        let mut opts = RenderOptions::default();
-        opts.scale = 100;
+        let area = AreaSnapshot {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 5,
+            ..Default::default()
+        };
+        let opts = RenderOptions {
+            scale: 100,
+            ..Default::default()
+        };
         assert_eq!(dimensions(&area, &opts), (320, 160));
-        opts.scale = 1;
+        let opts = RenderOptions {
+            scale: 1,
+            ..Default::default()
+        };
         assert_eq!(dimensions(&area, &opts), (40, 20));
     }
 
@@ -963,18 +1006,40 @@ mod tests {
         let area = sample_area();
         assert_eq!(area.tiles.len(), 5);
         assert_eq!(area.buildings.len(), 1);
-        assert_eq!(area.units[0].assistant, true);
+        assert!(area.units[0].assistant);
     }
 
     #[test]
     fn invalid_area() {
-        let area = AreaSnapshot { x: 0, y: 0, w: 0, h: 5, ..Default::default() };
+        let area = AreaSnapshot {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 5,
+            ..Default::default()
+        };
         assert!(render_ascii(&area, &RenderOptions::default()).is_err());
         assert!(render_png(&area, &RenderOptions::default()).is_err());
-        let big = AreaSnapshot { x: 0, y: 0, w: 401, h: 1, ..Default::default() };
+        let big = AreaSnapshot {
+            x: 0,
+            y: 0,
+            w: 401,
+            h: 1,
+            ..Default::default()
+        };
         assert!(render_svg(&big, &RenderOptions::default()).is_err());
-        let px_big = AreaSnapshot { x: 0, y: 0, w: 100, h: 100, ..Default::default() };
-        let opts = RenderOptions { scale: 32, grid: false, highlight_assistant: true };
+        let px_big = AreaSnapshot {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+            ..Default::default()
+        };
+        let opts = RenderOptions {
+            scale: 32,
+            grid: false,
+            highlight_assistant: true,
+        };
         assert!(render_png(&px_big, &opts).is_err());
     }
 
@@ -1001,13 +1066,17 @@ mod tests {
         a2.units[0].x = 116.2;
         a2.units[0].y = 71.2;
         let t2 = render_ascii(&a2, &RenderOptions::default()).unwrap();
-        assert_eq!(t2.split('\n').nth(0).unwrap().chars().nth(2), Some('@'));
+        assert_eq!(t2.split('\n').next().unwrap().chars().nth(2), Some('@'));
     }
 
     #[test]
     fn png_magic_and_size() {
         let area = sample_area();
-        let opts = RenderOptions { scale: 8, grid: true, highlight_assistant: true };
+        let opts = RenderOptions {
+            scale: 8,
+            grid: true,
+            highlight_assistant: true,
+        };
         let png = render_png(&area, &opts).unwrap();
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
         let img = image::load_from_memory(&png).unwrap();
@@ -1045,7 +1114,13 @@ mod tests {
         assert!(render_png(&area, &RenderOptions::default()).is_ok());
         assert!(render_svg(&area, &RenderOptions::default()).is_ok());
         assert!(render_ascii(&area, &RenderOptions::default()).is_ok());
-        let empty = AreaSnapshot { x: 0, y: 0, w: 2, h: 2, ..Default::default() };
+        let empty = AreaSnapshot {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+            ..Default::default()
+        };
         assert!(render_ascii(&empty, &RenderOptions::default()).unwrap() == "..\n..");
     }
 }

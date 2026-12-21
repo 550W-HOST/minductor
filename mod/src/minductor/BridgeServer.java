@@ -139,6 +139,40 @@ public final class BridgeServer {
             exchange.sendJson(200, bridge.buildingJsonById(id));
             return;
         }
+        if (path.equals("/v1/logic/processors")) {
+            requireMethod(method, "GET");
+            exchange.sendJson(200, bridge.logicProcessorsJson());
+            return;
+        }
+        if (path.equals("/v1/logic/validate")) {
+            requireMethod(method, "POST");
+            Jval body = parseBody(request);
+            Jval codeValue = body.get("code");
+            if (codeValue == null || codeValue.isNull()) {
+                throw new ApiException(400, "bad_request", "Missing field: code");
+            }
+            boolean privileged = body.has("privileged") && body.get("privileged") != null
+                    && !body.get("privileged").isNull() && body.get("privileged").asBool();
+            exchange.sendJson(200, bridge.logicValidateJson(codeValue.asString(), privileged));
+            return;
+        }
+        if (path.startsWith("/v1/logic/processors/")) {
+            String rest = path.substring("/v1/logic/processors/".length());
+            if (rest.endsWith("/code")) {
+                requireMethod(method, "POST");
+                int id = parseId(rest.substring(0, rest.length() - "/code".length()), "processor");
+                Jval body = parseBody(request);
+                Jval codeValue = body.get("code");
+                if (codeValue == null || codeValue.isNull()) {
+                    throw new ApiException(400, "bad_request", "Missing field: code");
+                }
+                exchange.sendJson(200, bridge.logicSetCode(id, codeValue.asString()));
+                return;
+            }
+            requireMethod(method, "GET");
+            exchange.sendJson(200, bridge.logicProcessorJson(parseId(rest, "processor")));
+            return;
+        }
         if (path.equals("/v1/actions")) {
             if ("GET".equals(method)) {
                 exchange.sendJson(200, bridge.actionsList());

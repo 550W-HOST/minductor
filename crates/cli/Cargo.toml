@@ -15,6 +15,8 @@ futures-util.workspace = true
 libc = "0.2"
 tokio.workspace = true
 serde_json.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
 minductor-client = { path = "../client" }
 minductor-daemon = { path = "../daemon" }
 minductor-mcp = { path = "../mcp" }

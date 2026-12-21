@@ -24,7 +24,10 @@ pub fn runtime_dir() -> PathBuf {
         }
     }
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".local").join("state").join("minductor")
+    PathBuf::from(home)
+        .join(".local")
+        .join("state")
+        .join("minductor")
 }
 
 pub fn default_bridge_discovery() -> PathBuf {
@@ -122,7 +125,12 @@ pub struct ToolResult {
 
 impl ToolResult {
     pub fn new(text: impl Into<String>, data: Value) -> Self {
-        Self { ok: true, text: text.into(), data, image: None }
+        Self {
+            ok: true,
+            text: text.into(),
+            data,
+            image: None,
+        }
     }
 
     pub fn with_image(mut self, image: ToolImage) -> Self {

@@ -10,8 +10,14 @@ use minductor_protocol::{
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+mod tui;
+
 #[derive(Parser)]
-#[command(name = "minductor", version, about = "Minductor CLI: Mindustry agent control plane")]
+#[command(
+    name = "minductor",
+    version,
+    about = "Minductor CLI: Mindustry agent control plane"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -49,6 +55,18 @@ enum Command {
     View {
         #[command(subcommand)]
         command: ViewCommand,
+    },
+    /// Interactive human debug console (TUI)
+    Tui {
+        /// Refresh interval in milliseconds (100..5000)
+        #[arg(long, default_value_t = 400, value_parser = clap::value_parser!(u64).range(100..=5000))]
+        refresh_ms: u64,
+        /// Initial viewport width in tiles
+        #[arg(long, default_value_t = 36)]
+        width: i32,
+        /// Initial viewport height in tiles
+        #[arg(long, default_value_t = 22)]
+        height: i32,
     },
     /// Run the MCP stdio server
     Mcp {
@@ -140,7 +158,11 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Daemon { port, bind, discovery } => {
+        Command::Daemon {
+            port,
+            bind,
+            discovery,
+        } => {
             let mut opts = minductor_daemon::DaemonOptions::default();
             if let Some(p) = port {
                 opts.port = p;
@@ -161,16 +183,28 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&health)?);
                 return Ok(());
             }
-            let pid = health.pointer("/daemon/pid").and_then(|v| v.as_u64()).unwrap_or(0);
-            let ver = health.pointer("/daemon/version").and_then(|v| v.as_str()).unwrap_or("?");
-            let uptime = health.pointer("/daemon/uptimeSeconds").and_then(|v| v.as_u64()).unwrap_or(0);
+            let pid = health
+                .pointer("/daemon/pid")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let ver = health
+                .pointer("/daemon/version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let uptime = health
+                .pointer("/daemon/uptimeSeconds")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             println!("daemon: ok pid={pid} version={ver} uptime={uptime}s");
             let connected = health
                 .pointer("/mod/connected")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if connected {
-                let mh = health.pointer("/mod/health").cloned().unwrap_or(Value::Null);
+                let mh = health
+                    .pointer("/mod/health")
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 let in_game = mh.get("inGame").and_then(|v| v.as_bool()).unwrap_or(false);
                 let map = mh.get("gameVersion").and_then(|v| v.as_str()).unwrap_or("");
                 let tick = mh.get("tick").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -212,11 +246,26 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::View { command } => run_view(command).await,
+        Command::Tui {
+            refresh_ms,
+            width,
+            height,
+        } => {
+            tui::run_tui(tui::core::TuiOptions {
+                refresh_ms,
+                width,
+                height,
+            })
+            .await
+        }
         Command::Mcp { opts } => minductor_mcp::run_stdio(opts).await,
         Command::Up => {
             let daemon = ensure_daemon().await?;
             let health = daemon.health().await?;
-            let pid = health.pointer("/daemon/pid").and_then(|v| v.as_u64()).unwrap_or(0);
+            let pid = health
+                .pointer("/daemon/pid")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             println!("daemon: ok pid={pid}");
             let mut connected = false;
             for attempt in 0..4 {
@@ -259,7 +308,8 @@ async fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let disc: DaemonDiscovery = serde_json::from_str(
-                &std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?,
+                &std::fs::read_to_string(&path)
+                    .with_context(|| format!("read {}", path.display()))?,
             )
             .with_context(|| format!("parse {}", path.display()))?;
             let pid = disc.pid as i32;
@@ -288,7 +338,12 @@ async fn run(cli: Cli) -> Result<()> {
 async fn run_api(command: ApiCommand) -> Result<()> {
     let daemon = ensure_daemon().await?;
     match command {
-        ApiCommand::Search { query, category, limit, json } => {
+        ApiCommand::Search {
+            query,
+            category,
+            limit,
+            json,
+        } => {
             let value = daemon
                 .search(&query, category.as_deref(), limit, None, &[], &[])
                 .await?;
@@ -318,10 +373,15 @@ async fn run_api(command: ApiCommand) -> Result<()> {
                 let cat = tool.get("category").and_then(|v| v.as_str()).unwrap_or("");
                 let risk = tool.get("risk").and_then(|v| v.as_str()).unwrap_or("");
                 println!("{name} [{cat}/{risk}]");
-                println!("summary: {}", tool.get("summary").and_then(|v| v.as_str()).unwrap_or(""));
+                println!(
+                    "summary: {}",
+                    tool.get("summary").and_then(|v| v.as_str()).unwrap_or("")
+                );
                 println!(
                     "description: {}",
-                    tool.get("description").and_then(|v| v.as_str()).unwrap_or("")
+                    tool.get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
                 );
                 println!(
                     "inputSchema: {}",
@@ -332,7 +392,13 @@ async fn run_api(command: ApiCommand) -> Result<()> {
             }
             Ok(())
         }
-        ApiCommand::Call { name, args, args_file, json, out } => {
+        ApiCommand::Call {
+            name,
+            args,
+            args_file,
+            json,
+            out,
+        } => {
             let args_value = if let Some(path) = args_file {
                 let text = std::fs::read_to_string(&path)
                     .with_context(|| format!("read args file {}", path.display()))?;
@@ -380,18 +446,25 @@ async fn run_api(command: ApiCommand) -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&result.data)?);
                 }
                 if let Some(image) = &result.image {
-                    println!(
-                        "[image {} {} bytes]",
-                        image.mime_type,
-                        image.data.len()
-                    );
+                    println!("[image {} {} bytes]", image.mime_type, image.data.len());
                 }
             }
             Ok(())
         }
-        ApiCommand::Watch { types, since, json, max_seconds, heartbeat_ms } => {
+        ApiCommand::Watch {
+            types,
+            since,
+            json,
+            max_seconds,
+            heartbeat_ms,
+        } => {
             let resp = daemon
-                .open_stream(since, types.as_deref().unwrap_or(""), heartbeat_ms, max_seconds)
+                .open_stream(
+                    since,
+                    types.as_deref().unwrap_or(""),
+                    heartbeat_ms,
+                    max_seconds,
+                )
                 .await?;
             let mut stream = resp.bytes_stream();
             let mut buf = Vec::new();
@@ -425,7 +498,16 @@ async fn run_api(command: ApiCommand) -> Result<()> {
 
 async fn run_view(command: ViewCommand) -> Result<()> {
     match command {
-        ViewCommand::Render { x, y, w, h, scale, format, grid, out } => {
+        ViewCommand::Render {
+            x,
+            y,
+            w,
+            h,
+            scale,
+            format,
+            grid,
+            out,
+        } => {
             let daemon = ensure_daemon().await?;
             let mut args = json!({
                 "format": format.to_ascii_lowercase(),
@@ -498,7 +580,12 @@ async fn run_view(command: ViewCommand) -> Result<()> {
 }
 
 fn pass(label: &str, ok: bool, detail: &str) -> bool {
-    println!("{} {} - {}", if ok { "PASS" } else { "FAIL" }, label, detail);
+    println!(
+        "{} {} - {}",
+        if ok { "PASS" } else { "FAIL" },
+        label,
+        detail
+    );
     ok
 }
 
@@ -553,30 +640,57 @@ async fn run_doctor() -> Result<()> {
                     pass(
                         "mod-health",
                         true,
-                        &format!("{} inGame={} map={map} mode={mode}", disc_path.display(), h.get("inGame").and_then(|v| v.as_bool()).unwrap_or(false)),
+                        &format!(
+                            "{} inGame={} map={map} mode={mode}",
+                            disc_path.display(),
+                            h.get("inGame").and_then(|v| v.as_bool()).unwrap_or(false)
+                        ),
                     );
                 }
                 Err(e) => {
-                    pass("mod-health", false, &format!("{}: {e}", disc_path.display()));
+                    pass(
+                        "mod-health",
+                        false,
+                        &format!("{}: {e}", disc_path.display()),
+                    );
                 }
             },
             Err(e) => {
-                pass("mod-health", false, &format!("{}: {e}", disc_path.display()));
+                pass(
+                    "mod-health",
+                    false,
+                    &format!("{}: {e}", disc_path.display()),
+                );
             }
         },
         Err(e) => {
-            pass("mod-discovery", false, &format!("{}: {e}", disc_path.display()));
+            pass(
+                "mod-discovery",
+                false,
+                &format!("{}: {e}", disc_path.display()),
+            );
         }
     }
     let daemon_path = default_daemon_discovery();
     match DaemonClient::from_discovery(&daemon_path) {
         Ok(client) => match client.health().await {
             Ok(h) => {
-                let pid = h.pointer("/daemon/pid").and_then(|v| v.as_u64()).unwrap_or(0);
-                pass("daemon-health", true, &format!("{} pid={pid}", daemon_path.display()));
+                let pid = h
+                    .pointer("/daemon/pid")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                pass(
+                    "daemon-health",
+                    true,
+                    &format!("{} pid={pid}", daemon_path.display()),
+                );
             }
             Err(e) => {
-                pass("daemon-health", false, &format!("{}: {e} (run `minductor up`)", daemon_path.display()));
+                pass(
+                    "daemon-health",
+                    false,
+                    &format!("{}: {e} (run `minductor up`)", daemon_path.display()),
+                );
             }
         },
         Err(e) => {

@@ -67,15 +67,22 @@ impl Server {
     async fn new(opts: McpOptions) -> anyhow::Result<Self> {
         let mode = opts.mode.trim().to_ascii_lowercase();
         if !matches!(mode.as_str(), "search" | "hybrid" | "direct") {
-            anyhow::bail!("invalid --mode '{}': expected search, hybrid or direct", opts.mode);
+            anyhow::bail!(
+                "invalid --mode '{}': expected search, hybrid or direct",
+                opts.mode
+            );
         }
         let include = split_list(&opts.include);
         let exclude = split_list(&opts.exclude);
-        let daemon = ensure_daemon().await.map_err(|e| anyhow::anyhow!("daemon: {e}"))?;
+        let daemon = ensure_daemon()
+            .await
+            .map_err(|e| anyhow::anyhow!("daemon: {e}"))?;
         let value = daemon
             .tools(Some(&opts.profile), &include, &exclude)
             .await
-            .map_err(|e| anyhow::anyhow!("failed to load tools for profile '{}': {e}", opts.profile))?;
+            .map_err(|e| {
+                anyhow::anyhow!("failed to load tools for profile '{}': {e}", opts.profile)
+            })?;
         let tools: Vec<ToolSpec> = value
             .get("tools")
             .cloned()
@@ -106,7 +113,15 @@ impl Server {
             tools.len(),
             exposed.len()
         );
-        Ok(Self { opts, include, exclude, mode, daemon, tools, exposed })
+        Ok(Self {
+            opts,
+            include,
+            exclude,
+            mode,
+            daemon,
+            tools,
+            exposed,
+        })
     }
 
     fn meta_schema(name: &str) -> Value {
@@ -251,7 +266,10 @@ impl Server {
             format!("No tools matched '{query}'.")
         } else {
             let mut t = lines.join("\n");
-            t.push_str(&format!("\n{}", serde_json::to_string(&hits).unwrap_or_default()));
+            t.push_str(&format!(
+                "\n{}",
+                serde_json::to_string(&hits).unwrap_or_default()
+            ));
             t
         };
         Ok(text_result(text, false))
@@ -269,7 +287,10 @@ impl Server {
             .await
             .map_err(|e| client_error_text(&e))?;
         let tool = value.get("tool").cloned().unwrap_or(value);
-        let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or(&canonical);
+        let name = tool
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&canonical);
         let summary = tool.get("summary").and_then(|v| v.as_str()).unwrap_or("");
         let text = format!(
             "{name}: {summary}\n{}",
@@ -301,7 +322,12 @@ impl Server {
 
 fn client_error_text(e: &ClientError) -> String {
     match e {
-        ClientError::Api { status, code, message, .. } => {
+        ClientError::Api {
+            status,
+            code,
+            message,
+            ..
+        } => {
             format!("tool error ({status} {code}): {message}")
         }
         other => format!("tool error: {other}"),
@@ -381,7 +407,10 @@ async fn handle_message(server: &Server, msg: &Value) -> Option<Value> {
         "tools/list" => Some(rpc_result(id, server.list_tools())),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             if name.is_empty() {
                 return Some(rpc_error(id, -32602, "tools/call requires params.name"));
             }
@@ -432,9 +461,7 @@ pub async fn run_stdio(opts: McpOptions) -> anyhow::Result<()> {
             continue;
         }
         if let Some(resp) = handle_message(&server, &msg).await {
-            stdout
-                .write_all(format!("{}\n", resp).as_bytes())
-                .await?;
+            stdout.write_all(format!("{}\n", resp).as_bytes()).await?;
             stdout.flush().await?;
         }
     }

@@ -20,9 +20,13 @@ start:
 stop:
     ./scripts/stop-server.sh
 
-# Run the end-to-end smoke test.
+# Run the end-to-end smoke test (against the shared dev server).
 smoke:
     ./scripts/smoke.sh
+
+# Run the full isolated end-to-end integration suite (starts its own server).
+integration:
+    ./scripts/integration.sh
 
 # Show the command to activate the development environment in this shell.
 env:

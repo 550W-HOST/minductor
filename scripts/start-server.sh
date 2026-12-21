@@ -13,6 +13,7 @@ MAP="${MINDUCTOR_MAP:-fortress}"
 MODE="${MINDUCTOR_MODE:-sandbox}"
 PORT="${MINDUCTOR_PORT:-47600}"
 BIND="${MINDUCTOR_BIND:-127.0.0.1}"
+GAME_PORT="${MINDUCTOR_GAME_PORT:-}"
 DISCOVERY="${MINDUCTOR_DISCOVERY:-$MINDUCTOR_DEV_RUN/bridge.json}"
 
 log() { printf '[start-server] %s\n' "$*"; }
@@ -41,7 +42,7 @@ if [[ -f "$PID_FILE" ]]; then
 fi
 
 LOG_FILE="$MINDUCTOR_DEV_LOGS/server.log"
-log "starting Mindustry headless (map=$MAP mode=$MODE bind=$BIND port=$PORT)"
+log "starting Mindustry headless (map=$MAP mode=$MODE bind=$BIND port=$PORT${GAME_PORT:+ gamePort=$GAME_PORT})"
 log "discovery=$DISCOVERY log=$LOG_FILE"
 # Keep stdin open with an O_RDWR FIFO so the headless console does not see EOF.
 # This avoids a lingering `sleep infinity` / pipe wrapper process.
@@ -55,7 +56,11 @@ SERVER_PID=$!
 popd >/dev/null
 echo "$SERVER_PID" > "$PID_FILE"
 exec 9>&-
-printf 'host %s %s\n' "$MAP" "$MODE" > "$FIFO"
+if [[ -n "$GAME_PORT" ]]; then
+  printf 'config port %s\nhost %s %s\n' "$GAME_PORT" "$MAP" "$MODE" > "$FIFO"
+else
+  printf 'host %s %s\n' "$MAP" "$MODE" > "$FIFO"
+fi
 log "launched pid $SERVER_PID"
 
 deadline=$((SECONDS + 30))
