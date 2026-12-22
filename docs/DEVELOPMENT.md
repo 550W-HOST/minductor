@@ -60,7 +60,8 @@ just ci          # 本地完整 CI gate: fmt + clippy + test + integration
 just start       # 启动 headless server
 just stop        # 停止 headless server
 just smoke       # 端到端冒烟（需要 server 已启动）
-just integration # 隔离端口的完整端到端（自动启停 server/daemon）
+just integration # 隔离端口的完整端到端（自动启停 server/daemon，含单端口挂载 smoke）
+just mount-smoke # 仅运行单端口挂载模式 smoke（游戏端口同时承载 HTTP + 游戏协议）
 just install     # 构建 release 并安装二进制到 ~/.local/bin（可用 MINDUCTOR_INSTALL_DIR 覆盖）
 just npm-pack    # 打包当前平台的 npm MCP 包到 .minductor/artifacts/npm
 just npm-smoke   # 隔离安装本地 npm tarball 并冒烟测试启动器
@@ -94,6 +95,7 @@ just clean-dev   # 清理 .minductor/
 
 - 启动/停止服务器一律用 `scripts/start-server.sh` / `scripts/stop-server.sh`，通过 `.minductor/run/server.pid` 防重复与安全停止；不要 `pkill` 模糊匹配。
 - 集成测试若需要独立 daemon，使用 `.minductor/tmp/` 或 `.minductor/smoke/` 下的 discovery/日志，端口避开 `47600`/`47610`；测试结束停止自己启动的进程并清理临时目录。
+- `scripts/integration.sh` 末尾会运行 `scripts/mount-smoke.sh`（隔离 `.minductor/mount-smoke/`，默认游戏/挂载端口 6572、daemon 47634），验证 `MINDUCTOR_MOUNT_GAME_PORT=1` 下游戏端口同时响应 HTTP health/daemon 工具调用和游戏 TCP 首包；该脚本也可单独通过 `just mount-smoke` 运行。
 - 写操作测试在 sandbox 地图或独立 server 实例上进行，避免破坏共享的调试服务器状态。
 - 渲染/导出产物默认写入 `.minductor/artifacts/`。
 - 构建下载的临时文件放在目标目录旁边（如 `$MINDUCTOR_HOME/tmp/`），不使用 `/tmp`。

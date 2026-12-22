@@ -76,4 +76,7 @@ log "starting isolated daemon (http=${MINDUCTOR_DAEMON_PORT})"
 log "running e2e checks"
 python3 "$REPO_DIR/scripts/e2e.py"
 
+log "running single-port mount-mode smoke test"
+bash "$REPO_DIR/scripts/mount-smoke.sh"
+
 log "integration passed; artifacts kept at $INT_ROOT/artifacts"

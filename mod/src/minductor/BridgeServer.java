@@ -24,10 +24,14 @@ public final class BridgeServer {
     }
 
     public void start() throws IOException {
+        start(true);
+    }
+
+    public void start(boolean publishDiscovery) throws IOException {
         server = new HttpServer(host, port, this::handle);
         server.start();
         bridge.setHttpRunning(true);
-        bridge.writeDiscovery(server.port(), host);
+        if (publishDiscovery) bridge.writeDiscovery(server.port(), host);
     }
 
     public int port() {

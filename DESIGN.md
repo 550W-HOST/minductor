@@ -409,6 +409,16 @@ daemon 支持多 bridge：默认路径来自 `MINDUCTOR_DISCOVERY`，或通过 `
 - 资源：`minductor://guide`（使用指南 markdown）、`minductor://tools`（当前允许工具索引 JSON）、`minductor://state`（实时 `game.get_state`）、`minductor://events`（`events.watch since=0 max=50`）；`resources/read` 对 live 资源按当前 profile/include/exclude 调用 daemon 工具并在不允许时返回错误。
 - Prompt：`prompts/list` 提供 `mindustry_task`（参数 `goal`），`prompts/get` 返回带搜索优先流程与当前 profile/mode 的 user message。
 
+## 8.2 单端口复用（HTTP 挂载到游戏端口）
+
+- 动机：部分 hosting 面板只开放一个公网端口（如游戏的 30601），希望同时提供 minductor HTTP bridge。
+- 实现：`MINDUCTOR_MOUNT_GAME_PORT=1` 时，mod 在 `init()`（Mindustry 绑定端口之前）启动 127.0.0.1 临时端口上的 `BridgeServer`，通过反射替换 `Net.provider` 为 `MuxNetProvider`；首次 `hostServer(port)` 时分配随机内部游戏端口（TCP+UDP 同时可用，40000–59999），调用原 `ArcNetProvider.hostServer(internalPort)`，并在公共 `port` 启动 `GamePortMux`：
+  - TCP：accept 后最多嗅探首个 HTTP 方法前缀（`GET `、`POST ` 等，200ms 超时）；匹配则转发到内部 HTTP bridge，否则转发到内部游戏端口；双向字节流透传。
+  - UDP：外部 `DatagramSocket` 接收后按客户端地址映射到独立转发 `DatagramSocket`，再发给内部游戏 UDP 端口，保证游戏侧仍看到不同客户端 UDP 端点；空闲 120s 清理。
+  - 启动完成后重写 discovery，`httpPort` 指向公共游戏端口（`MINDUCTOR_BIND` 作为 host 字段），daemon/MCP 无需修改即可连接。
+- 限制：反射私有字段版本敏感；玩家 TCP 源 IP 在游戏侧统一为 127.0.0.1（影响 IP 封禁/管理/日志）；内部游戏监听仍绑定通配随机端口（需防火墙保护）；首包探测对超高延迟或异常客户端可能误判；UDP 多客户端通过独立转发 socket 保持区分但增加一跳。
+- 验证：`scripts/mount-smoke.sh`（端口复用 HTTP health + 游戏 RegisterTCP 首包 + daemon `game.get_state`）以及 `MINDUCTOR_MOUNT_GAME_PORT=1` 下完整 e2e 30 项通过；默认独立端口路径继续由常规 e2e 覆盖。
+
 ## 8.3 桌面真实帧尝试记录
 
 - Payload 限制：`action.drop_payload` 固定丢弃 payload 序列最后一个（原生 `dropLastPayload`），返回 `payloadAfter/payloadsAfter` 剩余列表；未提供任意 `index` 选择，也未针对 ground payload source（如 PayloadSource 特殊交互）实现单独动作，按原生 Payloadc 通用入口处理可拾取建筑/单位。

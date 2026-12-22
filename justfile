@@ -36,6 +36,10 @@ smoke:
 integration:
     ./scripts/integration.sh
 
+# Smoke-test single-port mount mode (HTTP bridge + game protocol on one TCP port).
+mount-smoke:
+    ./scripts/mount-smoke.sh
+
 # Run the full CI gate locally (fmt, clippy, tests, isolated integration).
 ci:
     cargo fmt --all -- --check
