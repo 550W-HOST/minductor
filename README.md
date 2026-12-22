@@ -33,8 +33,6 @@ Get the mod jar (same jar for every platform):
 npx -y @puqing-works/minductor-mcp --print-mod-jar
 ```
 
-> The npm package is not published to the registry yet. Until it is, build from source (see the bottom of this file) to get `minductor-mod.jar` and the binaries.
-
 Copy the printed `minductor-mod.jar` into your Mindustry server's `mods/` or `config/mods/` directory and restart the server. You should see:
 
 ```text
@@ -228,4 +226,4 @@ Development workflow, tests, the complete environment variable reference, single
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — Development workflow, environment variables, tests, packaging
 - [CHANGELOG.md](CHANGELOG.md) — Change history
 
-Current status: 65 tools, headless path verified end-to-end against real Mindustry v160.8; real desktop frame capture has not been tested in a display environment; OAuth and dynamic tokens are not implemented; the npm publishing workflow is configured but the package has not been published to the npm registry yet.
+Current status: 65 tools, headless path verified end-to-end against real Mindustry v160.8; real desktop frame capture has not been tested in a display environment; OAuth and dynamic tokens are not implemented; npm packages are published as `@puqing-works/minductor-mcp@160.8.0` (version tracks Mindustry).

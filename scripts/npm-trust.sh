@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Configure npm trusted publishing (GitHub Actions OIDC) for all Minductor npm packages.
-# Run AFTER the first publish exists. Requires npm >= 11.5.1 (Node 24+) and an authenticated
-# npm session/token with package admin rights:
+# Run AFTER the first publish exists. Requires npm >= 11.5.1 (Node 24+) and an interactive
+# login with 2FA/OTP (npm rejects bypass-2FA granular tokens for the trust API):
 #   npm login --registry https://registry.npmjs.org
-#   scripts/npm-trust.sh [--dry-run]
+#   node24/npm scripts/npm-trust.sh [--dry-run]
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
