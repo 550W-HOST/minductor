@@ -133,6 +133,7 @@ CLI 提供子命令 `minductor mcp`，也提供独立二进制 `minductor-mcp`�
 - `--exclude category 或 tool.name（逗号分隔）`
 - `--mode search|hybrid|direct`（默认 `hybrid`）
 - `--name`：MCP serverInfo.name（默认 `minductor`）
+- `--http`：改用 **Streamable HTTP** 传输（默认 stdio 完全兼容），可配 `--bind`（默认 `127.0.0.1`）、`--port`（默认 `8765`）、`--token`（或环境变量 `MINDUCTOR_MCP_TOKEN`）
 
 模式语义：
 
@@ -143,6 +144,18 @@ CLI 提供子命令 `minductor mcp`，也提供独立二进制 `minductor-mcp`�
 | `direct` | 元工具 + profile 过滤后的全部工具（工具名中的 `.` 转为 `_`） |
 
 MCP 中 `api_*` 的 `name` 参数同时接受点号与下划线形式（例如 `action.build` / `action_build`）。
+
+**Streamable HTTP 模式**（最小可用 MCP 规范实现）：
+
+```bash
+minductor mcp --http --bind 127.0.0.1 --port 8765 --token my-secret --profile builder --mode hybrid
+# 或独立二进制：minductor-mcp --http --port 8765 --token my-secret
+```
+
+- 端点：`POST /mcp`（JSON-RPC 请求；`Accept: application/json` 返回 JSON，`Accept: text/event-stream` 或 `?stream=1` 返回 SSE `event: message` 流）、`GET /mcp`（SSE keepalive 流，可选 `?maxSeconds=N` 便于测试/自动断开）、`DELETE /mcp`（终止会话）、`GET /health`（就绪检查）。
+- 会话：`initialize` 响应返回 `Mcp-Session-Id` 头；后续请求需携带该头，缺失返回 400，未知/已终止会话返回 404；通知（`notifications/initialized`）返回 202。
+- 鉴权：设置 `--token` / `MINDUCTOR_MCP_TOKEN` 时要求 `Authorization: Bearer <token>`，失败返回 401 + `WWW-Authenticate: Bearer`；未设置 token 仅允许 loopback 绑定（非 loopback 无 token 会拒绝启动）。
+- profile/include/exclude/mode 过滤与 stdio 完全一致；支持 initialize/tools/list/tools/call/resources/list|read/prompts/list|get/ping。
 
 此外 MCP 提供资源与 prompt，便于 agent 直接获取上下文：
 
@@ -165,9 +178,9 @@ MCP 中 `api_*` 的 `name` 参数同时接受点号与下划线形式（例如 `
 | `world` | `world.get_tile`, `world.query_area` | tile/区域快照 |
 | `entity` | `entity.list_units`, `entity.get_unit`, `entity.list_buildings`, `entity.get_building` | 单位/建筑实体 |
 | `content` | `content.list`, `content.get`, `content.tech_tree` | 方块/物品/液体/单位目录与科技树 |
-| `action` | `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.stop`, `action.configure`, `action.withdraw`, `action.deposit`, `action.respawn`, `action.repair`, `action.research`, `action.set_factory_plan`, `action.get`, `action.cancel`, `action.list` | 助手/建筑/经济/研究/工厂计划操作队列 |
+| `action` | `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.stop`, `action.configure`, `action.withdraw`, `action.deposit`, `action.respawn`, `action.repair`, `action.research`, `action.set_factory_plan`, `action.possess`, `action.release`, `action.get`, `action.cancel`, `action.list` | 助手/建筑/经济/研究/工厂计划/附身操作队列 |
 | `military` | `military.attack`, `military.follow`, `military.command_units`, `military.set_stance` | 战斗、跟随与团队单位指挥 |
-| `logic` | `logic.list_processors`, `logic.get_processor`, `logic.set_code`, `logic.validate_mlog`, `logic.list_memories`, `logic.read_memory`, `logic.write_memory` | Mindustry Logic (mlog) 处理器与 memory cell/bank |
+| `logic` | `logic.list_processors`, `logic.get_processor`, `logic.set_code`, `logic.validate_mlog`, `logic.get_links`, `logic.set_links`, `logic.list_memories`, `logic.read_memory`, `logic.write_memory` | Mindustry Logic (mlog) 处理器、链接与 memory cell/bank |
 | `schematic` | `schematic.info`, `schematic.export`, `schematic.place` | `.msch` 解析、区域导出、队列/即时放置 |
 | `events` | `events.watch` | 事件批量拉取（支持游标与类型过滤） |
 | `view` | `view.render_map`, `view.get_frame` | 示意渲染；`view.get_frame` 在桌面 mod 抓取 framebuffer（PNG/JPEG/RGBA），headless 返回 501 unsupported |
@@ -184,7 +197,7 @@ Profile：
 - `admin` = `full` + `debug`
 - 未指定 profile 时不过滤（全部工具）；未知 profile 返回 400。
 
-当前共 52 个工具；`debug` 类动作在 mod 侧默认关闭，只有启动服务器时设置 `MINDUCTOR_ENABLE_DEBUG=1` 才允许执行（工具仍可列出，调用返回 403 `debug_disabled`）。
+当前共 56 个工具；`debug` 类动作在 mod 侧默认关闭，只有启动服务器时设置 `MINDUCTOR_ENABLE_DEBUG=1` 才允许执行（工具仍可列出，调用返回 403 `debug_disabled`）。
 
 `include` / `exclude` 可匹配分类名、精确工具名或 `前缀.*`；过滤在 `/v1/tools` 与 `/v1/tools/call` 都会执行，拒绝返回 403 `tool_not_allowed`。
 
@@ -233,6 +246,7 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 | `MINDUCTOR_MAP` / `MINDUCTOR_MODE` / `MINDUCTOR_PORT` / `MINDUCTOR_BIND` | `start-server.sh` 的服务器参数 |
 | `MINDUCTOR_GAME_PORT` | 可选 Mindustry 游戏端口（用于多实例/集成测试，如 6568） |
 | `MINDUCTOR_ENABLE_DEBUG` | 设为 `1` 启用 mod 侧 `debug.give`/`debug.spawn_unit`/`debug.damage_building`/`debug.set_health` 与 `schematic.place instant`（默认关闭） |
+| `MINDUCTOR_MCP_TOKEN` | MCP Streamable HTTP 的 Bearer token（也可用 `--token`；未设置时仅允许 loopback） |
 | `MINDUCTOR_INSTALL_DIR` | `scripts/install.sh` 的二进制安装目录（默认 `~/.local/bin`） |
 | `MINDUCTOR_TOOLCHAIN_HOME` / `MINDUCTOR_INTEGRATION_DIR` | `scripts/integration.sh` 的工具链根目录 / 隔离运行目录（默认 `.minductor/integration`） |
 
@@ -241,14 +255,14 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 当前已完成：
 
 - Java 17 mod（真实 Mindustry v160.8 headless 验证）：HTTP 查询、动作队列（移动/建造/拆除/采矿/攻击/跟随/配置/存取/指挥/复活/修复/研究/工厂计划/放置 schematic）、事件流、mlog 校验/加载、memory cell 读写、科技树/波次/规则查询、debug 动作（give/spawn_unit/damage_building/set_health）、桌面 framebuffer 抓帧代码路径与 discovery；
-- Rust daemon：**52 个工具**注册/搜索/profile/include/exclude、daemon 事件 hub（ring buffer + 多订阅 fan-out + sessionId/重连/游标/回放/心跳）、示意渲染、`view.get_frame` 桌面帧解析；
+- Rust daemon：**56 个工具**注册/搜索/profile/include/exclude、daemon 事件 hub（ring buffer + 多订阅 fan-out + sessionId/重连/游标/回放/心跳）、示意渲染、`view.get_frame` 桌面帧解析；
 - Rust CLI：daemon/status/doctor/api/state/view/mcp/up/down + **TUI 调试控制台（键盘 + 鼠标）**；
-- MCP stdio server：search/hybrid/direct 三种模式、JSON-RPC 2.0、资源（guide/tools/state/events）与 `mindustry_task` prompt；
+- MCP server：stdio 与 **Streamable HTTP** 双传输、search/hybrid/direct 三种模式、JSON-RPC 2.0、会话/SSE/Bearer 鉴权、资源（guide/tools/state/events）与 `mindustry_task` prompt；
 - 脚本：bootstrap / start-server / stop-server / smoke / **integration（隔离端到端）** / install（release 安装）；`.github/workflows/ci.yml`；
 - 渲染：确定性 PNG/SVG/ASCII 与单元测试；
-- 测试：Rust 单元测试（daemon hub/frame + render + TUI）+ `scripts/integration.sh` 真实游戏端到端 21 项（写动作、repair/research/factory、mlog、memory、schematic、debug、事件 hub 多订阅/心跳、MCP resources/prompts、TUI PTY）。
+- 测试：Rust 单元测试（daemon hub/frame + MCP HTTP + render + TUI）+ `scripts/integration.sh` 真实游戏端到端 24 项（写动作、repair/research/factory、possess/release、logic links、mlog、memory、schematic、debug、事件 hub 多订阅/心跳、MCP stdio + Streamable HTTP、TUI PTY）。
 
-后续方向：桌面真机帧捕获验证、MCP Streamable HTTP 传输、多游戏会话路由、possession/更多工厂队列操作、状态增量订阅、蓝图差异对比与动作编排器。
+后续方向：桌面真机帧捕获验证、多游戏会话路由、工厂队列细粒度操作、状态增量订阅、蓝图差异对比与动作编排器。
 
 ## 开发与测试
 

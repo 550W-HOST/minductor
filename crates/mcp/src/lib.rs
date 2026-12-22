@@ -1,11 +1,20 @@
 //! Minimal MCP stdio server for Minductor (newline-delimited JSON-RPC 2.0).
 
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use clap::Args;
 use minductor_client::{ensure_daemon, ClientError, DaemonClient};
 use minductor_protocol::{ToolCallRequest, ToolResult, ToolSpec};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Args)]
 pub struct McpOptions {
@@ -24,6 +33,18 @@ pub struct McpOptions {
     /// MCP server name reported in serverInfo
     #[arg(long, default_value = "minductor")]
     pub name: String,
+    /// Serve MCP Streamable HTTP instead of stdio (POST/GET/DELETE /mcp)
+    #[arg(long)]
+    pub http: bool,
+    /// Bind address for HTTP transport
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: String,
+    /// Port for HTTP transport
+    #[arg(long, default_value_t = 8765)]
+    pub port: u16,
+    /// Optional bearer token for HTTP transport (defaults to MINDUCTOR_MCP_TOKEN)
+    #[arg(long)]
+    pub token: Option<String>,
 }
 
 fn split_list(s: &Option<String>) -> Vec<String> {
@@ -54,7 +75,7 @@ const HOT_TOOLS: &[&str] = &[
 
 const GUIDE: &str = r#"# Minductor usage guide
 
-Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (52 in the current build).
+Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (56 in the current build).
 
 ## How to call tools
 
@@ -74,9 +95,10 @@ The canonical tool name is `<category>.<action>` (for example `world.query_area`
 - Write actions are **asynchronous operations**: `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.attack`, `action.follow`, `action.schematic_place`, etc. return `{opId, kind, status, progress, data}`. Poll with `action.get` (`{"opId": "op-1"}`) or watch `op.*` events; cancel with `action.cancel`.
 - Typical loop: `game.get_state` -> `world.query_area` around the assistant/core -> choose an action -> poll `action.get` until `done`/`failed` -> verify with `world.get_tile` / `game.get_state` or `view.render_map`.
 - `action.get` / `action.cancel` accept `opId` or `op_id`.
+- Possession: `action.possess` switches control to a same-team `playerControllable` unit (`rules.possessionAllowed` must be true); `action.release` restores the target's original controller and the parked assistant body (or respawns at a core).
 - Events: `events.watch` takes `{since?, types?, timeoutMs?, max?}`; `since=-1` means only new events, `since=0` replays the ring buffer. Events are served by the daemon event hub (single upstream mod stream, multi-subscriber ring buffer, sessionId-aware reconnect/gap); responses include `sessionId`. Event types include `world.load`, `wave.start`, `block.built`, `block.broken`, `unit.spawn`, `unit.destroy`, `op.created`, `op.progress`, `op.done`, `op.failed`, `op.cancelled`, `tech.researched`, `factory.plan`.
 - Rendering: `view.render_map` returns a PNG image (inline image content) or ASCII/SVG schematic; defaults to a 40x30 viewport centered on the assistant/core. Use `format: "ascii"` for a token-light map or `png` for visual inspection. `view.get_frame` is unsupported on headless servers (501); on the desktop mod it captures the live framebuffer as PNG/JPEG/RGBA.
-- mlog: `logic.validate_mlog` checks code; `logic.list_processors` / `logic.get_processor` / `logic.set_code` inspect and program logic processor buildings.
+- mlog: `logic.validate_mlog` checks code; `logic.list_processors` / `logic.get_processor` / `logic.set_code` inspect and program logic processor buildings; `logic.get_links` / `logic.set_links` inspect or replace a processor's links (target buildings must be within range; linkMap is rebuilt).
 - Schematics: `schematic.export` turns an area into base64 `.msch`; `schematic.info` decodes it; `schematic.place` places it (top-left x,y; default queues BuildPlans for the assistant, `instant: true` requires the server to be started with `MINDUCTOR_ENABLE_DEBUG=1`).
 - Economy: `action.withdraw` / `action.deposit` transfer items between a building (default team core) and the assistant; `action.configure` sets sorter/switch configs.
 - Repair/research/factories: `action.repair` heals a damaged friendly building via the assistant's native healing; `action.research` checks tech prerequisites/costs (waived in sandbox/infinite resources) and unlocks content; `action.set_factory_plan` selects a UnitFactory/UnitAssembler plan; `entity.get_building` includes enriched power/status/factory queue fields.
@@ -87,6 +109,10 @@ The canonical tool name is `<category>.<action>` (for example `world.query_area`
 ## Profiles and modes
 
 MCP launch arguments pick a profile (`--profile core|builder|commander|logic|vision|full|admin`), optional `--include/--exclude` and exposure mode (`--mode search|hybrid|direct`). Only tools allowed by the profile are visible/callable. `admin` adds `debug.*`; `commander` adds `military.*`; `logic` adds `logic.*`; `builder`/`commander` include `schematic.*`; `full`/`admin` include everything except/all including debug.
+
+## MCP transports
+
+The server exposes the same tool/resource/profile surface over newline-delimited JSON-RPC on stdio (default) or Streamable HTTP with `minductor mcp --http --bind 127.0.0.1 --port 8765 [--token TOKEN]`. HTTP uses `POST /mcp` (JSON or SSE via Accept/`?stream=1`), `GET /mcp` (SSE keepalive, optional `?maxSeconds=N`), `DELETE /mcp` (terminate session), `Mcp-Session-Id` session headers, optional Bearer auth (`--token`/`MINDUCTOR_MCP_TOKEN`), and `GET /health`.
 
 ## TUI (for humans)
 
@@ -617,6 +643,418 @@ async fn handle_message(server: &Server, msg: &Value) -> Option<Value> {
     }
 }
 
+/// Public entry point: dispatches to HTTP transport when `--http` is set,
+/// otherwise preserves the newline-delimited stdio transport.
+pub async fn run(opts: McpOptions) -> anyhow::Result<()> {
+    if opts.http {
+        run_http(opts).await
+    } else {
+        run_stdio(opts).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP Streamable HTTP transport (minimal spec implementation)
+// ---------------------------------------------------------------------------
+
+struct HttpState {
+    server: Arc<Server>,
+    token: Option<String>,
+    sessions: Mutex<HashMap<String, Instant>>,
+}
+
+fn new_session_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:032x}", nanos ^ ((std::process::id() as u128) << 64))
+}
+
+fn is_loopback_bind(bind: &str) -> bool {
+    matches!(bind.trim(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+fn header_session(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn check_http_auth(state: &HttpState, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(token) = &state.token else {
+        return Ok(());
+    };
+    let expected = format!("Bearer {token}");
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    if provided == expected {
+        Ok(())
+    } else {
+        Err(Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::WWW_AUTHENTICATE, "Bearer realm=\"minductor-mcp\"")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                json!({"error": {"code": "unauthorized", "message": "Missing or invalid bearer token"}})
+                    .to_string(),
+            ))
+            .unwrap())
+    }
+}
+
+fn wants_sse(headers: &HeaderMap, stream: Option<&String>) -> bool {
+    if let Some(flag) = stream {
+        let f = flag.trim().to_ascii_lowercase();
+        if f == "1" || f == "true" || f == "yes" {
+            return true;
+        }
+        if f == "0" || f == "false" || f == "no" {
+            return false;
+        }
+    }
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|a| a.contains("text/event-stream") && !a.contains("application/json"))
+        .unwrap_or(false)
+}
+
+fn http_json(status: StatusCode, value: &Value, session: Option<&str>) -> Response {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(sid) = session {
+        builder = builder.header("mcp-session-id", sid);
+    }
+    builder
+        .body(axum::body::Body::from(
+            serde_json::to_string(value).unwrap_or_default(),
+        ))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn http_sse_value(status: StatusCode, value: &Value, session: Option<&str>) -> Response {
+    let data = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+    let body = format!("event: message\ndata: {data}\n\n");
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("mcp-session-id", session.unwrap_or_default());
+    if session.is_none() {
+        builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache");
+    }
+    builder
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn http_text(status: StatusCode, text: &str) -> Response {
+    (status, text.to_string()).into_response()
+}
+
+fn rpc_http_error(status: StatusCode, code: i64, message: &str) -> Response {
+    http_json(
+        status,
+        &json!({"jsonrpc": "2.0", "id": null, "error": {"code": code, "message": message}}),
+        None,
+    )
+}
+
+fn session_valid(state: &HttpState, sid: &str) -> bool {
+    let sessions = state.sessions.lock().unwrap();
+    sessions.contains_key(sid)
+}
+
+fn touch_session(state: &HttpState, sid: &str) {
+    let mut sessions = state.sessions.lock().unwrap();
+    if let Some(last) = sessions.get_mut(sid) {
+        *last = Instant::now();
+        // Opportunistically prune sessions idle for > 2 hours.
+        let cutoff = Instant::now() - Duration::from_secs(2 * 60 * 60);
+        sessions.retain(|_, t| *t >= cutoff);
+    }
+}
+
+async fn http_health(State(state): State<Arc<HttpState>>) -> Response {
+    let sessions = state.sessions.lock().unwrap().len();
+    Json(json!({"ok": true, "transport": "streamable-http", "sessions": sessions})).into_response()
+}
+
+async fn http_post(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_http_auth(&state, &headers) {
+        return resp;
+    }
+    let msg: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return rpc_http_error(
+                StatusCode::BAD_REQUEST,
+                -32700,
+                &format!("Parse error: {e}"),
+            )
+        }
+    };
+    if !msg.is_object() {
+        return rpc_http_error(
+            StatusCode::BAD_REQUEST,
+            -32600,
+            "JSON-RPC request must be a single object",
+        );
+    }
+    let method = msg
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let has_id = msg.get("id").is_some();
+    let is_initialize = method == "initialize";
+    let session_header = header_session(&headers);
+
+    let sid = if is_initialize {
+        let sid = new_session_id();
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(sid.clone(), Instant::now());
+        Some(sid)
+    } else {
+        let Some(sid) = session_header else {
+            return rpc_http_error(
+                StatusCode::BAD_REQUEST,
+                -32000,
+                "Missing Mcp-Session-Id header; initialize first",
+            );
+        };
+        if !session_valid(&state, &sid) {
+            return rpc_http_error(
+                StatusCode::NOT_FOUND,
+                -32001,
+                "Unknown or terminated MCP session; initialize again",
+            );
+        }
+        touch_session(&state, &sid);
+        Some(sid)
+    };
+    let sid_ref = sid.as_deref();
+
+    if !has_id {
+        // Notifications (e.g. notifications/initialized) are acknowledged with 202.
+        if method.starts_with("notifications/") {
+            let mut builder = Response::builder().status(StatusCode::ACCEPTED);
+            if let Some(sid) = sid_ref {
+                builder = builder.header("mcp-session-id", sid);
+            }
+            return builder
+                .body(axum::body::Body::empty())
+                .unwrap_or_else(|_| StatusCode::ACCEPTED.into_response());
+        }
+        return rpc_http_error(StatusCode::ACCEPTED, -32600, "Notification without method");
+    }
+
+    let Some(resp) = handle_message(&state.server, &msg).await else {
+        return http_text(StatusCode::ACCEPTED, "");
+    };
+    let sse = wants_sse(&headers, query.get("stream"));
+    if is_initialize {
+        // Expose the session header on SSE initialize responses too.
+        if sse {
+            let data = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+            let sse_body = format!("event: message\ndata: {data}\n\n");
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .header(header::CACHE_CONTROL, "no-cache");
+            if let Some(sid) = sid_ref {
+                builder = builder.header("mcp-session-id", sid);
+            }
+            return builder
+                .body(axum::body::Body::from(sse_body))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
+    if sse {
+        http_sse_value(StatusCode::OK, &resp, sid_ref)
+    } else {
+        http_json(StatusCode::OK, &resp, sid_ref)
+    }
+}
+
+async fn http_get(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = check_http_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(sid) = header_session(&headers) else {
+        return rpc_http_error(
+            StatusCode::BAD_REQUEST,
+            -32000,
+            "Missing Mcp-Session-Id header; initialize first",
+        );
+    };
+    if !session_valid(&state, &sid) {
+        return rpc_http_error(
+            StatusCode::NOT_FOUND,
+            -32001,
+            "Unknown or terminated MCP session; initialize again",
+        );
+    }
+    touch_session(&state, &sid);
+    let max_seconds = query
+        .get("maxSeconds")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(300);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    tokio::spawn(async move {
+        if tx
+            .send(Ok(Bytes::from_static(b": connected\n\n")))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let started = Instant::now();
+        let interval = Duration::from_secs(10);
+        loop {
+            if max_seconds > 0 && started.elapsed() >= Duration::from_secs(max_seconds) {
+                break;
+            }
+            let mut wait = interval;
+            if max_seconds > 0 {
+                wait = wait.min(Duration::from_secs(max_seconds).saturating_sub(started.elapsed()));
+            }
+            if wait.is_zero() {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {
+                    if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                        break;
+                    }
+                }
+                _ = tx.closed() => break,
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("mcp-session-id", sid)
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn http_delete(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_http_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(sid) = header_session(&headers) else {
+        return rpc_http_error(
+            StatusCode::BAD_REQUEST,
+            -32000,
+            "Missing Mcp-Session-Id header; initialize first",
+        );
+    };
+    let removed = state.sessions.lock().unwrap().remove(&sid);
+    if removed.is_some() {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        rpc_http_error(
+            StatusCode::NOT_FOUND,
+            -32001,
+            "Unknown or terminated MCP session; initialize again",
+        )
+    }
+}
+
+fn bind_addr(bind: &str, port: u16) -> String {
+    if bind.contains(':') && !bind.starts_with('[') {
+        format!("[{bind}]:{port}")
+    } else {
+        format!("{bind}:{port}")
+    }
+}
+
+pub async fn run_http(opts: McpOptions) -> anyhow::Result<()> {
+    let token = opts.token.clone().or_else(|| {
+        std::env::var("MINDUCTOR_MCP_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    if !is_loopback_bind(&opts.bind) && token.is_none() {
+        anyhow::bail!(
+            "refusing to bind MCP HTTP on non-loopback address '{}' without --token or MINDUCTOR_MCP_TOKEN",
+            opts.bind
+        );
+    }
+    if token.is_none() {
+        eprintln!(
+            "[minductor-mcp] HTTP auth disabled (loopback bind {}); set --token or MINDUCTOR_MCP_TOKEN to require Bearer auth",
+            opts.bind
+        );
+    }
+    let server = Arc::new(Server::new(opts.clone()).await?);
+    let state = Arc::new(HttpState {
+        server,
+        token,
+        sessions: Mutex::new(HashMap::new()),
+    });
+    let app = Router::new()
+        .route("/mcp", post(http_post).get(http_get).delete(http_delete))
+        .route("/health", get(http_health))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind(bind_addr(&opts.bind, opts.port)).await?;
+    let actual = listener.local_addr()?;
+    eprintln!(
+        "[minductor-mcp] Streamable HTTP listening on http://{actual}/mcp (profile={}, mode={}, auth={})",
+        opts.profile,
+        opts.mode,
+        if opts.token.is_some() || std::env::var("MINDUCTOR_MCP_TOKEN").is_ok() {
+            "bearer"
+        } else {
+            "none"
+        }
+    );
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("[minductor-mcp] HTTP shutting down");
+    };
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    Ok(())
+}
+
 pub async fn run_stdio(opts: McpOptions) -> anyhow::Result<()> {
     let server = Server::new(opts).await?;
     let stdin = tokio::io::stdin();
@@ -658,4 +1096,88 @@ pub async fn run_stdio(opts: McpOptions) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_are_unique_and_hex() {
+        let a = new_session_id();
+        let b = new_session_id();
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn loopback_bind_detection() {
+        assert!(is_loopback_bind("127.0.0.1"));
+        assert!(is_loopback_bind("localhost"));
+        assert!(is_loopback_bind("::1"));
+        assert!(!is_loopback_bind("0.0.0.0"));
+        assert!(!is_loopback_bind("192.168.1.5"));
+    }
+
+    #[test]
+    fn sse_negotiation_prefers_json_when_both_accepted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            "application/json, text/event-stream".parse().unwrap(),
+        );
+        assert!(!wants_sse(&headers, None));
+        headers.insert(header::ACCEPT, "text/event-stream".parse().unwrap());
+        assert!(wants_sse(&headers, None));
+        assert!(wants_sse(&headers, Some(&"1".to_string())));
+        assert!(!wants_sse(&headers, Some(&"0".to_string())));
+    }
+
+    #[test]
+    fn http_auth_checks_bearer_token() {
+        let opts = McpOptions {
+            profile: "builder".into(),
+            include: None,
+            exclude: None,
+            mode: "hybrid".into(),
+            name: "minductor".into(),
+            http: true,
+            bind: "127.0.0.1".into(),
+            port: 8765,
+            token: Some("secret".into()),
+        };
+        let daemon = DaemonClient::new(minductor_protocol::DaemonDiscovery {
+            protocol_version: 1,
+            version: "test".into(),
+            pid: 1,
+            host: "127.0.0.1".into(),
+            http_port: 1,
+            token: "t".into(),
+            started_at: 0,
+        })
+        .unwrap();
+        // Build a minimal Server-like state without contacting daemon by using
+        // the struct directly (tests inside this module can construct it).
+        let server = Server {
+            opts,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            mode: "hybrid".into(),
+            daemon,
+            tools: Vec::new(),
+            exposed: HashMap::new(),
+        };
+        let state = HttpState {
+            server: Arc::new(server),
+            token: Some("secret".into()),
+            sessions: Mutex::new(HashMap::new()),
+        };
+        let mut headers = HeaderMap::new();
+        assert!(check_http_auth(&state, &headers).is_err());
+        headers.insert(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
+        assert!(check_http_auth(&state, &headers).is_err());
+        headers.insert(header::AUTHORIZATION, "Bearer secret".parse().unwrap());
+        assert!(check_http_auth(&state, &headers).is_ok());
+    }
 }

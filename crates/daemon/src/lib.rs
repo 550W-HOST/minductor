@@ -549,6 +549,25 @@ fn build_registry() -> Vec<ToolSpec> {
             vec![json!({"buildingId": 42, "unit": "dagger"}), json!({"x": 114, "y": 73, "plan": 0})],
         ),
         spec(
+            "action.possess", "action", "Possess a friendly controllable unit",
+            "Switches assistant control to a same-team playerControllable unit (requires rules.possessionAllowed). The original assistant body/controller are parked and restored on release.",
+            "write",
+            schema_object(
+                json!({
+                    "unitId": prop("integer", "Unit id to possess")
+                }),
+                vec!["unitId"],
+            ),
+            vec![json!({"unitId": 123})],
+        ),
+        spec(
+            "action.release", "action", "Release possessed unit and restore assistant",
+            "Restores the possessed unit's original controller/AI and returns control to the parked assistant body (or respawns at a core if it was lost).",
+            "write",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
             "military.attack", "military", "Attack a unit, building or position",
             "Orders the assistant to attack a target unitId or buildingId, or fire at tile coordinates x,y. Operation completes when the target is destroyed (or when timeout elapses for position fire).",
             "write",
@@ -634,6 +653,38 @@ fn build_registry() -> Vec<ToolSpec> {
                 vec!["id", "code"],
             ),
             vec![json!({"id": 227, "code": "print \"hello\"\nend"})],
+        ),
+        spec(
+            "logic.get_links", "logic", "List processor links and link map",
+            "Returns a logic processor's links (index/name/x/y/valid + resolved target building info) and linkMap name->index table.",
+            "read",
+            schema_object(json!({"id": prop("integer", "Processor building id")}), vec!["id"]),
+            vec![json!({"id": 42})],
+        ),
+        spec(
+            "logic.set_links", "logic", "Set processor links",
+            "Replaces a logic processor's links from a list of {x,y,name?} tile targets within processor range; auto-generates unique names when omitted and rebuilds linkMap/executor links.",
+            "write",
+            schema_object(
+                json!({
+                    "id": prop("integer", "Processor building id"),
+                    "links": {
+                        "type": "array",
+                        "description": "Target buildings {x,y,name?}",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x": {"type": "integer"},
+                                "y": {"type": "integer"},
+                                "name": {"type": "string"}
+                            },
+                            "required": ["x", "y"]
+                        }
+                    }
+                }),
+                vec!["id", "links"],
+            ),
+            vec![json!({"id": 42, "links": [{"x": 112, "y": 73}]})],
         ),
         spec(
             "logic.validate_mlog", "logic", "Validate/compile mlog code",
@@ -1969,6 +2020,38 @@ async fn dispatch(
                 op,
             ))
         }
+        "action.possess" => {
+            let unit_id = arg_i64(args, "unitId")
+                .or_else(|| arg_i64(args, "unit_id"))
+                .ok_or_else(|| ToolError::input("missing required argument: unitId"))?;
+            let modc = get_mod().await?;
+            let op = modc
+                .action(&json!({"kind": "possess", "unitId": unit_id}))
+                .await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            let utype = op
+                .pointer("/data/type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("possess {utype} #{unit_id} -> {status} ({op_id})"),
+                op,
+            ))
+        }
+        "action.release" => {
+            let modc = get_mod().await?;
+            let op = modc.action(&json!({"kind": "release"})).await?;
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            let assistant_id = op
+                .pointer("/data/assistantId")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            Ok(ToolResult::new(
+                format!("release -> {status} (assistant #{assistant_id})"),
+                op,
+            ))
+        }
         "military.attack" => {
             let mut body = Map::new();
             body.insert("kind".into(), json!("attack"));
@@ -2088,6 +2171,41 @@ async fn dispatch(
                 .unwrap_or(0);
             Ok(ToolResult::new(
                 format!("Loaded mlog into processor #{id}: {instructions} instructions"),
+                data,
+            ))
+        }
+        "logic.get_links" => {
+            let id = req_i64(args, "id")?;
+            let modc = get_mod().await?;
+            let data = modc.logic_links(id).await?;
+            let count = data
+                .get("links")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Processor #{id}: {count} link(s)"),
+                data,
+            ))
+        }
+        "logic.set_links" => {
+            let id = req_i64(args, "id")?;
+            let links = args
+                .get("links")
+                .cloned()
+                .ok_or_else(|| ToolError::input("missing required argument: links"))?;
+            if !links.is_array() {
+                return Err(ToolError::input("links must be an array of {x,y,name?}"));
+            }
+            let modc = get_mod().await?;
+            let data = modc.logic_set_links(id, &links).await?;
+            let count = data
+                .get("links")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Processor #{id}: links updated ({count})"),
                 data,
             ))
         }

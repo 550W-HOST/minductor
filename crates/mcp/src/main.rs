@@ -1,5 +1,5 @@
 use clap::Parser;
-use minductor_mcp::{run_stdio, McpOptions};
+use minductor_mcp::{run, McpOptions};
 
 #[derive(Parser)]
 #[command(name = "minductor-mcp", about = "Minductor MCP stdio server")]
@@ -14,7 +14,7 @@ fn main() {
         .enable_all()
         .build()
         .expect("failed to build tokio runtime");
-    if let Err(err) = runtime.block_on(run_stdio(cli.opts)) {
+    if let Err(err) = runtime.block_on(run(cli.opts)) {
         eprintln!("[minductor-mcp] fatal: {err:#}");
         std::process::exit(1);
     }

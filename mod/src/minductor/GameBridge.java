@@ -107,6 +107,14 @@ public final class GameBridge {
     private Unit assistant;
     private AssistantController controller;
 
+    // Possession bookkeeping: assistant points at the possessed unit while
+    // possessing is true; the original assistant body/controller are parked.
+    private boolean possessing = false;
+    private Unit homeAssistant;
+    private AssistantController homeController;
+    private Unit possessedUnit;
+    private mindustry.entities.units.UnitController possessedOriginalController;
+
     private final Object eventLock = new Object();
     private final ArrayList<Event> events = new ArrayList<>();
     private long eventSeq = 0;
@@ -349,6 +357,11 @@ public final class GameBridge {
     private void resetWorld() {
         assistant = null;
         controller = null;
+        possessing = false;
+        homeAssistant = null;
+        homeController = null;
+        possessedUnit = null;
+        possessedOriginalController = null;
         lastTick = -1;
         for (Op op : snapshotOps()) {
             if (isActive(op)) {
@@ -366,6 +379,16 @@ public final class GameBridge {
 
     private void ensureAssistant() {
         if (!Vars.state.isGame()) return;
+        if (possessing) {
+            if (assistant != null && !assistant.dead && assistant.isValid()) return;
+            // The possessed body was lost; restore its controller if possible
+            // and fall back to the parked home body (or spawn a new assistant).
+            restorePossessedTargetController();
+            possessing = false;
+            cancelOps(new String[]{"move_to", "attack", "follow", "mine", "build", "deconstruct",
+                    "repair", "schematic_place"}, "assistant_lost", "Possessed unit was lost");
+            if (restoreHomeAssistant()) return;
+        }
         if (assistant != null && !assistant.dead && assistant.isValid()) return;
         if (assistant != null && assistant.dead) assistant = null;
         Team team = Vars.state.rules.defaultTeam;
@@ -527,6 +550,8 @@ public final class GameBridge {
         out.put("itemCapacity", unit.type.itemCapacity);
         out.put("flying", unit.type.flying);
         out.put("canBuild", unit.type.buildSpeed > 0f);
+        out.put("possessing", possessing);
+        if (possessing && homeAssistant != null) out.put("homeAssistantId", homeAssistant.id);
         Vec2 target = controller == null ? null : controller.target();
         if (target != null) {
             out.put("moveTarget", Jval.newObject()
@@ -547,7 +572,9 @@ public final class GameBridge {
                 .put("health", round2(unit.health))
                 .put("maxHealth", round2(unit.maxHealth))
                 .put("dead", unit.dead)
-                .put("flying", unit.type != null && unit.type.flying);
+                .put("flying", unit.type != null && unit.type.flying)
+                .put("controller", unit.controller() == null ? ""
+                        : unit.controller().getClass().getSimpleName());
         if (includeAssistantFlag) {
             out.put("isAI", unit.isAI())
                     .put("isPlayer", unit.isPlayer())
@@ -743,7 +770,8 @@ public final class GameBridge {
         for (String kind : new String[]{"move_to", "stop", "mine", "build", "deconstruct",
                 "pause", "resume", "start_wave", "attack", "follow", "configure",
                 "withdraw", "deposit", "command_units", "set_stance", "respawn",
-                "schematic_place", "repair", "research", "set_factory_plan"}) {
+                "schematic_place", "repair", "research", "set_factory_plan",
+                "possess", "release"}) {
             actions.add(kind);
         }
         if (debugEnabled()) {
@@ -1648,6 +1676,8 @@ public final class GameBridge {
                     .put("buildCostMultiplier", round2(rules.buildCostMultiplier))
                     .put("unitBuildSpeedMultiplier", round2(rules.unitBuildSpeedMultiplier))
                     .put("unitMineSpeedMultiplier", round2(rules.unitMineSpeedMultiplier))
+                    .put("possessionAllowed", rules.possessionAllowed)
+                    .put("logicUnitControl", rules.logicUnitControl)
                     .put("mode", rules.mode() == null ? "" : rules.mode().name())
                     .put("defaultTeam", rules.defaultTeam == null ? "" : rules.defaultTeam.name)
                     .put("waveTeam", rules.waveTeam == null ? "" : rules.waveTeam.name)
@@ -1723,6 +1753,138 @@ public final class GameBridge {
         return out;
     }
 
+    private static Jval linkJson(LogicBlock.LogicBuild build, int index, LogicBlock.LogicLink link) {
+        Jval item = Jval.newObject()
+                .put("index", index)
+                .put("name", link.name == null ? "" : link.name)
+                .put("x", link.x)
+                .put("y", link.y)
+                .put("valid", link.valid);
+        try {
+            Building target = Vars.world.build(link.x, link.y);
+            if (target != null) {
+                item.put("targetId", target.id)
+                        .put("targetBlock", target.block == null ? "" : target.block.name)
+                        .put("targetTeam", target.team == null ? "" : target.team.name)
+                        .put("targetType", target instanceof LogicBlock.LogicBuild ? "processor"
+                                : target.block != null && target.block.hasItems ? "item"
+                                : target.block != null && target.block.hasLiquids ? "liquid" : "building");
+            }
+        } catch (Throwable ignored) {
+        }
+        return item;
+    }
+
+    private static Jval linksArrayJson(LogicBlock.LogicBuild build) {
+        Jval arr = Jval.newArray();
+        if (build.links != null) {
+            int idx = 0;
+            for (LogicBlock.LogicLink link : build.links) {
+                if (link == null) continue;
+                arr.add(linkJson(build, idx++, link));
+            }
+        }
+        return arr;
+    }
+
+    private static Jval linkMapJson(LogicBlock.LogicBuild build) {
+        Jval map = Jval.newObject();
+        try {
+            if (build.linkMap != null) {
+                for (arc.struct.ObjectIntMap.Entry<String> entry : build.linkMap) {
+                    if (entry != null && entry.key != null) map.put(entry.key, entry.value);
+                }
+            } else if (build.links != null) {
+                int idx = 0;
+                for (LogicBlock.LogicLink link : build.links) {
+                    if (link == null) continue;
+                    if (link.name != null) map.put(link.name, idx);
+                    idx++;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return map;
+    }
+
+    private static Jval linksResultJson(LogicBlock.LogicBuild build) {
+        return Jval.newObject()
+                .put("id", build.id)
+                .put("block", build.block == null ? "" : build.block.name)
+                .put("team", build.team == null ? "" : build.team.name)
+                .put("x", build.tileX())
+                .put("y", build.tileY())
+                .put("rangeTiles", round2(build.range() / (float) Vars.tilesize))
+                .put("links", linksArrayJson(build))
+                .put("linkList", linksArrayJson(build))
+                .put("linkMap", linkMapJson(build));
+    }
+
+    public Jval logicLinksJson(int id) throws ApiException {
+        return call(() -> linksResultJson(findLogicBuild(id)));
+    }
+
+    public Jval logicSetLinks(int id, Jval linksValue) throws ApiException {
+        return call(() -> {
+            LogicBlock.LogicBuild build = findLogicBuild(id);
+            if (linksValue == null || !linksValue.isArray()) {
+                throw new ApiException(400, "bad_request", "links must be an array");
+            }
+            if (linksValue.asArray().size > 128) {
+                throw new ApiException(400, "bad_request", "Too many links (max 128)");
+            }
+            List<LogicBlock.LogicLink> next = new ArrayList<>();
+            Set<String> names = new HashSet<>();
+            for (Jval item : linksValue.asArray()) {
+                if (item == null || !item.isObject()) {
+                    throw new ApiException(400, "bad_request", "Each link must be an object with x,y");
+                }
+                int x = item.getInt("x", -1);
+                int y = item.getInt("y", -1);
+                if (!inBounds(x, y)) {
+                    throw new ApiException(400, "out_of_bounds", "Link target (" + x + "," + y + ") is outside the map");
+                }
+                Building target = Vars.world.build(x, y);
+                if (target == null) {
+                    throw new ApiException(404, "link_target_not_found", "No building at link target " + x + "," + y);
+                }
+                if (target == build) {
+                    throw new ApiException(422, "link_self", "Processor cannot link to itself");
+                }
+                float distance = (float) Math.hypot(target.x() - build.x(), target.y() - build.y());
+                if (distance > build.range() + 0.5f) {
+                    throw new ApiException(422, "out_of_range",
+                            "Link target (" + x + "," + y + ") is outside processor range");
+                }
+                String name = item.has("name") && !item.isNull() ? item.getString("name", "") : "";
+                if (name.isEmpty()) {
+                    String base = LogicBlock.getLinkName(target.block);
+                    int n = 1;
+                    do {
+                        name = base + n;
+                        n++;
+                    } while (names.contains(name));
+                } else {
+                    if (names.contains(name)) {
+                        throw new ApiException(400, "duplicate_link_name", "Duplicate link name: " + name);
+                    }
+                }
+                names.add(name);
+                next.add(new LogicBlock.LogicLink(x, y, name, true));
+            }
+            build.links.clear();
+            for (LogicBlock.LogicLink link : next) build.links.add(link);
+            arc.struct.ObjectIntMap<String> map = new arc.struct.ObjectIntMap<>();
+            for (int i = 0; i < build.links.size; i++) {
+                LogicBlock.LogicLink link = build.links.get(i);
+                if (link != null && link.name != null) map.put(link.name, i);
+            }
+            build.linkMap = map;
+            build.updateLinks();
+            return linksResultJson(build);
+        });
+    }
+
     public Jval logicProcessorsJson() throws ApiException {
         return call(() -> {
             Jval processors = Jval.newArray();
@@ -1746,18 +1908,9 @@ public final class GameBridge {
             LogicBlock.LogicBuild build = findLogicBuild(id);
             Jval out = processorJson(build);
             out.put("code", build.code == null ? "" : build.code);
-            Jval linkArray = Jval.newArray();
-            if (build.links != null) {
-                for (LogicBlock.LogicLink link : build.links) {
-                    if (link == null) continue;
-                    linkArray.add(Jval.newObject()
-                            .put("name", link.name == null ? "" : link.name)
-                            .put("x", link.x)
-                            .put("y", link.y)
-                            .put("valid", link.valid));
-                }
-            }
+            Jval linkArray = linksArrayJson(build);
             out.put("linkList", linkArray);
+            out.put("linkMap", linkMapJson(build));
             Jval variables = Jval.newArray();
             if (build.executor != null && build.executor.vars != null) {
                 int limit = Math.min(build.executor.vars.length, 128);
@@ -2116,6 +2269,10 @@ public final class GameBridge {
                 return createResearch(request);
             case "set_factory_plan":
                 return createSetFactoryPlan(request);
+            case "possess":
+                return createPossess(request);
+            case "release":
+                return createRelease(request);
             case "damage_building":
                 return createDebugDamageBuilding(request);
             case "set_health":
@@ -2614,6 +2771,16 @@ public final class GameBridge {
         if (core.block instanceof CoreBlock && !((CoreBlock) core.block).allowSpawn) {
             throw new ApiException(422, "spawn_not_allowed", "Core does not allow respawning");
         }
+        if (possessing) {
+            restorePossessedTargetController();
+            possessing = false;
+            assistant = homeAssistant;
+            controller = homeController;
+            homeAssistant = null;
+            homeController = null;
+            possessedUnit = null;
+            possessedOriginalController = null;
+        }
         Unit old = assistant;
         if (controller != null) controller.stop();
         assistant = null;
@@ -2739,6 +2906,162 @@ public final class GameBridge {
         content = Vars.content.liquid(name);
         if (content != null) return content;
         return Vars.content.unit(name);
+    }
+
+    private void restorePossessedTargetController() {
+        Unit target = possessedUnit;
+        mindustry.entities.units.UnitController original = possessedOriginalController;
+        if (target != null && !target.dead && target.isValid()) {
+            try {
+                target.mineTile(null);
+                if (original != null) {
+                    original.unit(target);
+                    target.controller(original);
+                } else {
+                    target.resetController();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        possessedUnit = null;
+        possessedOriginalController = null;
+    }
+
+    private boolean restoreHomeAssistant() {
+        Unit home = homeAssistant;
+        AssistantController saved = homeController;
+        homeAssistant = null;
+        homeController = null;
+        if (home != null && !home.dead && home.isValid()) {
+            AssistantController hc = saved != null ? saved : new AssistantController(home);
+            hc.unit(home);
+            hc.stop();
+            home.controller(hc);
+            assistant = home;
+            controller = hc;
+            return true;
+        }
+        return false;
+    }
+
+    private Jval createPossess(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        if (!Vars.state.rules.possessionAllowed) {
+            throw new ApiException(422, "possession_disabled",
+                    "Unit possession is disabled by the current game rules (possessionAllowed=false)");
+        }
+        if (possessing) {
+            throw new ApiException(409, "already_possessing",
+                    "Assistant is already possessing a unit; release it first");
+        }
+        int id = integer(request, "unitId");
+        Unit target = findUnitById(id);
+        if (target == null || target.dead || !target.isValid()) {
+            throw new ApiException(404, "unit_not_found", "Unit not found: " + id);
+        }
+        if (target == assistant) {
+            throw new ApiException(422, "cannot_possess_self", "Assistant cannot possess itself");
+        }
+        if (target.team != assistant.team) {
+            throw new ApiException(422, "wrong_team", "Cannot possess another team's unit");
+        }
+        if (target.isPlayer()) {
+            throw new ApiException(422, "already_player_controlled",
+                    "Target unit is already controlled by a player");
+        }
+        if (target.type == null || !target.type.playerControllable) {
+            throw new ApiException(422, "not_controllable",
+                    "Unit type is not playerControllable: "
+                            + (target.type == null ? "unknown" : target.type.name));
+        }
+        cancelOps(new String[]{"move_to", "attack", "follow", "mine", "build", "deconstruct",
+                "repair", "schematic_place"}, "possessed", "Assistant possessed another unit");
+        if (controller != null) controller.stop();
+        if (assistant != null) {
+            assistant.mineTile(null);
+            assistant.mineTimer(0f);
+        }
+        Unit oldAssistant = assistant;
+        AssistantController oldController = controller;
+        mindustry.entities.units.UnitController previous = target.controller();
+        AssistantController nextController = new AssistantController(target);
+        nextController.stop();
+        target.controller(nextController);
+        homeAssistant = oldAssistant;
+        homeController = oldController;
+        possessedUnit = target;
+        possessedOriginalController = previous;
+        possessing = true;
+        assistant = target;
+        controller = nextController;
+        Jval data = Jval.newObject()
+                .put("unitId", target.id)
+                .put("type", target.type.name)
+                .put("team", target.team == null ? "" : target.team.name)
+                .put("x", round2(tile(target.x)))
+                .put("y", round2(tile(target.y)))
+                .put("health", round2(target.health))
+                .put("maxHealth", round2(target.maxHealth))
+                .put("previousController", previous == null ? "" : previous.getClass().getSimpleName())
+                .put("homeAssistantId", oldAssistant == null ? -1 : oldAssistant.id);
+        addEvent("assistant.possess", Jval.newObject()
+                .put("unitId", target.id)
+                .put("type", target.type.name)
+                .put("homeAssistantId", oldAssistant == null ? -1 : oldAssistant.id));
+        return finishDone("possess", request, data);
+    }
+
+    private Jval createRelease(Jval request) throws ApiException {
+        requireGame();
+        if (!possessing) {
+            throw new ApiException(409, "not_possessing", "Assistant is not currently possessing a unit");
+        }
+        cancelOps(new String[]{"move_to", "attack", "follow", "mine", "build", "deconstruct",
+                "repair", "schematic_place"}, "released", "Possessed unit was released");
+        Unit target = assistant;
+        if (controller != null) controller.stop();
+        int targetId = target == null ? -1 : target.id;
+        String targetType = target == null || target.type == null ? "" : target.type.name;
+        String restoredController = "";
+        String previousController = possessedOriginalController == null
+                ? "" : possessedOriginalController.getClass().getSimpleName();
+        restorePossessedTargetController();
+        if (target != null && !target.dead && target.isValid() && target.controller() != null) {
+            restoredController = target.controller().getClass().getSimpleName();
+        }
+        possessing = false;
+        assistant = null;
+        controller = null;
+        boolean restoredHome = restoreHomeAssistant();
+        if (!restoredHome) {
+            Team team = target != null && target.team != null ? target.team : Vars.state.rules.defaultTeam;
+            if (team == null) team = Team.sharded;
+            CoreBuild core = team.core();
+            if (core == null) throw new ApiException(409, "no_core", "No core available to respawn assistant");
+            Unit next = spawnAssistantAt(core);
+            if (next == null) throw new ApiException(500, "release_failed", "Failed to respawn assistant");
+        }
+        if (assistant == null || controller == null) {
+            throw new ApiException(500, "release_failed", "No assistant body available after release");
+        }
+        controller.stop();
+        Jval data = Jval.newObject()
+                .put("unitId", targetId)
+                .put("type", targetType)
+                .put("previousController", previousController)
+                .put("restoredController", restoredController)
+                .put("restoredHome", restoredHome)
+                .put("assistantId", assistant.id)
+                .put("assistantType", assistant.type == null ? "" : assistant.type.name)
+                .put("assistantX", round2(tile(assistant.x)))
+                .put("assistantY", round2(tile(assistant.y)))
+                .put("team", assistant.team == null ? "" : assistant.team.name);
+        addEvent("assistant.release", Jval.newObject()
+                .put("unitId", targetId)
+                .put("assistantId", assistant.id)
+                .put("restoredHome", restoredHome));
+        return finishDone("release", request, data);
     }
 
     private Jval createRepair(Jval request) throws ApiException {

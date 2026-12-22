@@ -81,6 +81,8 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 | `GET /v1/tech?query=&limit=&offset=` | 科技树节点查询（content/需求/目标/children/parent/planet/unlocked） |
 | `GET /v1/waves` | 波次状态与 `Rules.spawns` 的 SpawnGroup 列表 |
 | `GET /v1/rules` | 规则快照（波次/单位上限/速度/模式/队伍/paused 等） |
+| `GET /v1/logic/processors/{id}/links` | 处理器链接列表：`links[{index,name,x,y,valid,targetId?,targetBlock?,targetTeam?,targetType?}]` 与 `linkMap{name:index}` |
+| `POST /v1/logic/processors/{id}/links` | `{links:[{x,y,name?}]}`：校验目标建筑/范围/重名，替换 links、重建 linkMap 并 `updateLinks()` |
 | `GET /v1/tech` | 科技树节点（新增 `researched` 显式研究状态、`alwaysUnlocked`、`unlocked` 等） |
 | `GET /v1/frame?format=png\|jpeg\|rgba&width=&height=` | 桌面 mod framebuffer 抓帧（headless 返回 501 unsupported）；返回 format/mimeType/data(base64)/bytes/width/height/sourceWidth/sourceHeight |
 
@@ -107,6 +109,8 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 - `repair {buildingId?|x,y, timeoutTicks?}`：同队受损建筑修复；assistant 移动到 `buildRange` 内并调用原生 `Building.heal()`，以 `buildSpeed * buildSpeedMultiplier * rules.buildSpeed(team)` 计算速率，直到回满/超时/取消；已满血立即返回 `alreadyFull`。
 - `research {name}`：查找内容与 TechNode，校验父节点前置（campaign 下要求已解锁/已研究，sandbox 下内容视为可用），按 `node.requirements`/`content.researchRequirements()` 计算成本；campaign 且非 infiniteResources 时从 core 扣除资源，sandbox/infiniteResources 时 `costWaived=true`；调用 `UnlockableContent.unlock()`、加入 `rules.researched`，并触发 `tech.researched` 事件；重复调用返回 `alreadyResearched`。
 - `set_factory_plan {buildingId?|x,y, plan?|tier?|unit?}`：为 `UnitFactory`/`UnitAssembler` 选择生产计划（index/tier 或 unit 名）；Reconstructor 返回 `not_plan_configurable`（升级由 payload 单位决定）。
+- `possess {unitId}`：校验 `rules.possessionAllowed`、同队、非自身、非玩家控制、`unit.type.playerControllable`；取消当前 assistant 活跃 op，保存原 assistant body/`AssistantController` 与目标原 controller，将 `assistant` 切换到目标并挂新 `AssistantController`；数据返回 `unitId/type/homeAssistantId/previousController`。
+- `release`：取消活跃 op，恢复被附身单位原 controller/AI（或 resetController），恢复停靠的 home body 与其 controller（若 home 丢失则在 core 重新生成），返回 `assistantId/restoredController/restoredHome`；未附身返回 409 `not_possessing`。
 - `damage_building {buildingId?|x,y, amount?}` / `set_health {buildingId?|x,y, health}`：仅 `MINDUCTOR_ENABLE_DEBUG=1`，用于修复测试。
 - `schematic_place {base64, x, y, rotation?, instant?, timeoutTicks?}`：x,y 为 schematic 左上角（内部换算 Mindustry 中心坐标）；默认转 BuildPlan 队列并追踪目标；`instant=true` 需 `MINDUCTOR_ENABLE_DEBUG=1`，直接 `Schematics.place`。
 - `pause` / `resume` / `start_wave`：立即完成。
@@ -246,6 +250,8 @@ allowed(tool) = profile_allows(category)
 | `action.repair` | action | write | `{buildingId?\|x,y, timeoutTicks?}` → 原生 heal 至满血/超时/取消 |
 | `action.research` | action | write | `{name}` → 校验前置/扣费/解锁，返回 researched/costWaived/deducted |
 | `action.set_factory_plan` | action | write | `{buildingId?\|x,y, plan?\|tier?\|unit?}` → UnitFactory/UnitAssembler 计划 |
+| `action.possess` | action | write | `{unitId}` → 附身同队可操控单位（rules.possessionAllowed），保存 home body/原 controller |
+| `action.release` | action | write | `{}` → 恢复原 controller/AI + 恢复或重生 assistant body |
 | `action.get` | action | read | `{opId\|op_id}` |
 | `action.cancel` | action | write | `{opId\|op_id}` |
 | `action.list` | action | read | 最近操作 |
@@ -256,6 +262,8 @@ allowed(tool) = profile_allows(category)
 | `logic.list_processors` | logic | read | 处理器列表 |
 | `logic.get_processor` | logic | read | `{id}` → code/links/variables |
 | `logic.set_code` | logic | write | `{id, code}` |
+| `logic.get_links` | logic | read | `{id}` → links（含目标建筑解析）+ linkMap |
+| `logic.set_links` | logic | write | `{id, links:[{x,y,name?}]}` → 校验范围/重名并重建 linkMap/executor links |
 | `logic.validate_mlog` | logic | read | `{code, privileged?}` |
 | `logic.list_memories` | logic | read | memory cell/bank 列表 |
 | `logic.read_memory` | logic | read | `{id}` → capacity/numbers/objects |
@@ -329,9 +337,23 @@ daemon 启动时创建一个上游任务 `run_upstream` 持续连接 mod `/v1/st
 
 `ensure_daemon()`：先读 daemon discovery 并探测 `/v1/health`；失败则按 `MINDUCTOR_DAEMON_BIN` → 当前可执行文件同目录 `minductord` → `PATH` 查找二进制，以 stdin=null、stdout/stderr 追加到 `daemon_log_path()` 方式拉起，每 200ms 轮询 discovery + health，最多 ~8s；进程提前退出或超时会返回包含日志路径的清晰错误。
 
-## 8. MCP stdio 适配
+## 8. MCP 适配（stdio + Streamable HTTP）
 
-`crates/mcp` 自实现最小 JSON-RPC 2.0 换行分隔服务器，不引入外部 MCP 框架：
+`crates/mcp` 自实现最小 JSON-RPC 2.0 协议层，不引入外部 MCP 框架；同一 `Server`/`handle_message` 同时服务 stdio 与 Streamable HTTP，profile/include/exclude/mode 过滤完全复用。
+
+### 8.1 Streamable HTTP 传输
+
+`minductor mcp --http [--bind 127.0.0.1] [--port 8765] [--token ...]`（独立二进制 `minductor-mcp --http ...` 同理）：
+
+- **POST /mcp**：解析单个 JSON-RPC 对象。`initialize` 创建会话并返回 `Mcp-Session-Id` 响应头；后续请求必须携带该头（缺失 400，未知/已终止 404）。通知（`notifications/initialized`）返回 202 无 body。响应内容协商：默认 `application/json`；`Accept` 仅含 `text/event-stream` 或 `?stream=1` 时返回 `text/event-stream`（`event: message\ndata: {...}\n\n`）。JSON-RPC/工具错误按协议返回（工具错误为 result.isError）。
+- **GET /mcp**：校验会话后返回 SSE keepalive 流（`: connected` / `: keepalive`），`?maxSeconds=N` 限制时长，客户端断开即结束；用于满足 MCP SSE 流式响应能力。
+- **DELETE /mcp**：终止并移除会话，返回 204；再使用旧会话返回 404。
+- **鉴权**：`--token` 或 `MINDUCTOR_MCP_TOKEN` 设置后要求 `Authorization: Bearer <token>`（失败 401 + `WWW-Authenticate: Bearer`）；无 token 时仅允许 loopback bind，非 loopback 启动直接拒绝；`GET /health` 用于就绪检查。
+- 会话表内存存储（创建时间/最近使用时间，2 小时空闲清理），支持 initialize/tools/resources/prompts/ping 全部方法。
+
+### 8.2 stdio 适配
+
+`run_stdio` 保持换行分隔 JSON-RPC 2.0，不引入外部 MCP 框架：
 
 - 启动时 `ensure_daemon()` 并按 `--profile/--include/--exclude` 拉取工具列表缓存；运行时调用仍携带同样过滤参数由 daemon 强制校验。
 - 名称映射：canonical 点号 → MCP 暴露下划线；`api_*` 的 name 参数接受点号与下划线两种形式。
@@ -366,9 +388,8 @@ daemon 启动时创建一个上游任务 `run_upstream` 持续连接 mod `/v1/st
 ## 11. 路线图
 
 - **桌面真实帧**：桌面 mod `/v1/frame` 与 daemon `view.get_frame` 代码路径已完成编译验证，待有 DISPLAY/GL 的桌面机器实测；headless 保持 501。
-- **MCP Streamable HTTP**：计划把 MCP JSON-RPC handler 抽象为 transport（stdio + axum HTTP/SSE），提供 `minductor mcp --http [--port]` 或 daemon `/mcp`，保持 stdio 兼容；本批未实现。
-- **流式进阶**：状态/区域增量订阅（delta）、多游戏会话 hub 路由（当前 hub 单上游、session 变化重置）。
-- **更多动作**：`possess/release`（同队可操控单位附身）、工厂队列插入/取消、payload/物流细粒度操作、规则修改。
+- **流式进阶**：状态/区域增量订阅（delta）、多游戏会话 hub 路由（当前 hub 单上游、session 变化重置）、MCP HTTP 会话持久化/多节点。
+- **更多动作**：工厂队列插入/取消、payload/物流细粒度操作、规则修改（debug/admin 门控）；`possess/release` 已实现同队可操控单位附身与 controller/home 恢复。
 - **蓝图进阶**：schematic 旋转/差异对比/成本校验/批量放置策略与结构搜索。
 - **mlog 进阶**：display/links 可视化、代码模板、跳转/指令级严格校验与调试器。
 - **工程化**：CI 已覆盖 fmt/clippy/test/隔离 e2e（`.github/workflows/ci.yml`）；后续可加发布包/校验和、许可证确认。

@@ -233,6 +233,19 @@ public final class BridgeServer {
                 exchange.sendJson(200, bridge.logicSetCode(id, codeValue.asString()));
                 return;
             }
+            if (rest.endsWith("/links")) {
+                int id = parseId(rest.substring(0, rest.length() - "/links".length()), "processor");
+                if ("GET".equals(method)) {
+                    exchange.sendJson(200, bridge.logicLinksJson(id));
+                    return;
+                }
+                if ("POST".equals(method)) {
+                    Jval body = parseBody(request);
+                    exchange.sendJson(200, bridge.logicSetLinks(id, body.get("links")));
+                    return;
+                }
+                throw methodNotAllowed("GET, POST");
+            }
             requireMethod(method, "GET");
             exchange.sendJson(200, bridge.logicProcessorJson(parseId(rest, "processor")));
             return;

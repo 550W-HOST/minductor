@@ -310,6 +310,17 @@ impl ModClient {
         )
         .await
     }
+    pub async fn logic_links(&self, id: i64) -> Result<Value, ClientError> {
+        self.get(&format!("/v1/logic/processors/{id}/links"), &[])
+            .await
+    }
+    pub async fn logic_set_links(&self, id: i64, links: &Value) -> Result<Value, ClientError> {
+        self.post(
+            &format!("/v1/logic/processors/{id}/links"),
+            Some(&json!({"links": links})),
+        )
+        .await
+    }
     pub async fn logic_validate(&self, code: &str, privileged: bool) -> Result<Value, ClientError> {
         self.post(
             "/v1/logic/validate",

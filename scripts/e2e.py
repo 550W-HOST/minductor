@@ -189,6 +189,37 @@ def main():
         fail("invalid mlog set_code unexpectedly succeeded")
     ok("logic.list/get/set_code")
 
+    # 6a2. processor links get/set
+    links0 = ok_tool("logic.get_links", {"id": proc_id})["data"]
+    if "links" not in links0 or "linkMap" not in links0:
+        fail(f"logic.get_links shape unexpected: {links0}")
+    st, set_links = tool("logic.set_links", {"id": proc_id, "links": [{"x": sorter_pos[0], "y": sorter_pos[1]}]})
+    if st != 200:
+        fail(f"logic.set_links failed: {st} {set_links}")
+    ld = set_links["data"]
+    if len(ld.get("links", [])) != 1:
+        fail(f"set_links result count wrong: {ld}")
+    link = ld["links"][0]
+    if not link.get("valid") or link.get("targetBlock") != "sorter" or not link.get("name"):
+        fail(f"link target resolution wrong: {link}")
+    if link.get("name") not in ld.get("linkMap", {}):
+        fail(f"linkMap missing link name: {ld}")
+    got_links = ok_tool("logic.get_links", {"id": proc_id})["data"]
+    if len(got_links.get("links", [])) != 1 or got_links["links"][0]["name"] != link["name"]:
+        fail(f"logic.get_links mismatch: {got_links}")
+    gp = ok_tool("logic.get_processor", {"id": proc_id})["data"]
+    if len(gp.get("linkList", [])) != 1 or link["name"] not in gp.get("linkMap", {}):
+        fail(f"logic.get_processor links mismatch: {gp}")
+    st, bad_links = tool("logic.set_links", {"id": proc_id, "links": [{"x": 0, "y": 0}]}, expect_ok=False)
+    if st == 200:
+        fail(f"invalid link target accepted: {bad_links}")
+    st, clear_links = tool("logic.set_links", {"id": proc_id, "links": []})
+    if st != 200 or len(clear_links["data"].get("links", [])) != 0:
+        fail(f"clearing links failed: {st} {clear_links}")
+    # restore a link for later code tests
+    tool("logic.set_links", {"id": proc_id, "links": [{"x": sorter_pos[0], "y": sorter_pos[1], "name": "sorter1"}]})
+    ok("logic.get_links/set_links + linkMap/target resolution")
+
     # 6b. memory cell tools
     mem_pos = (cx - 7, cy)
     op = ok_tool("action.build", {"block": "memory-cell", "x": mem_pos[0], "y": mem_pos[1], "rotation": 0, "timeoutTicks": 300})["data"]
@@ -307,6 +338,83 @@ def main():
         fail(f"respawn result unexpected: {resp}")
     ok("action.respawn")
 
+    # 10a2. possession / release
+    pre_state = ok_tool("game.get_state")["data"]
+    home_id = pre_state["assistant"]["id"]
+    st, sp = tool("debug.spawn_unit", {"type": "dagger", "team": "sharded", "x": cx - 3, "y": cy + 4, "count": 1})
+    if st != 200:
+        fail(f"spawn possess target failed: {st} {sp}")
+    target_uid = sp["data"]["data"]["unitIds"][0]
+    unit_before = ok_tool("entity.get_unit", {"id": target_uid})["data"]
+    if "controller" not in unit_before:
+        fail(f"unit missing controller field: {unit_before}")
+    st, po = tool("action.possess", {"unitId": target_uid})
+    if st != 200 or po["data"]["status"] != "done":
+        fail(f"action.possess failed: {st} {po}")
+    pdata = po["data"]["data"]
+    if pdata.get("unitId") != target_uid or pdata.get("homeAssistantId") != home_id:
+        fail(f"possess result unexpected: {pdata}")
+    state_now = ok_tool("game.get_state")["data"]
+    if state_now["assistant"]["id"] != target_uid or not state_now["assistant"].get("possessing"):
+        fail(f"assistant did not switch to possessed unit: {state_now.get('assistant')}")
+    if not state_now["assistant"].get("controller", "") == "AssistantController":
+        # unit controller is only on entity.get_unit, assistant JSON has no controller
+        pass
+    possess_unit = ok_tool("entity.get_unit", {"id": target_uid})["data"]
+    if possess_unit.get("controller") != "AssistantController":
+        fail(f"possessed unit controller not AssistantController: {possess_unit}")
+    # second possess while already possessing
+    st, dup = tool("action.possess", {"unitId": target_uid}, expect_ok=False)
+    if st != 409:
+        fail(f"double possess should be 409: {st} {dup}")
+    # release
+    st, ro = tool("action.release", {})
+    if st != 200 or ro["data"]["status"] != "done":
+        fail(f"action.release failed: {st} {ro}")
+    rdata = ro["data"]["data"]
+    if rdata.get("restoredHome") is not True or rdata.get("assistantId") != home_id:
+        fail(f"release did not restore home assistant: {rdata}")
+    if rdata.get("restoredController") == "AssistantController" or not rdata.get("restoredController"):
+        fail(f"release did not restore original controller: {rdata}")
+    state_after = ok_tool("game.get_state")["data"]
+    if state_after["assistant"]["id"] != home_id or state_after["assistant"].get("possessing"):
+        fail(f"assistant not restored after release: {state_after.get('assistant')}")
+    restored_unit = ok_tool("entity.get_unit", {"id": target_uid})["data"]
+    if restored_unit.get("controller") == "AssistantController":
+        fail(f"released unit still uses AssistantController: {restored_unit}")
+    # error paths
+    st, rel = tool("action.release", {}, expect_ok=False)
+    if st != 409:
+        fail(f"release without possession should be 409: {st} {rel}")
+    st, selfp = tool("action.possess", {"unitId": home_id}, expect_ok=False)
+    if st != 422 or selfp.get("error", {}).get("code") != "cannot_possess_self":
+        fail(f"possess self should be 422 cannot_possess_self: {st} {selfp}")
+    st, ep = tool("debug.spawn_unit", {"type": "dagger", "team": "crux", "x": cx - 14, "y": cy + 12, "count": 1})
+    if st != 200:
+        fail(f"spawn enemy for possess test failed: {st} {ep}")
+    enemy_uid = ep["data"]["data"]["unitIds"][0]
+    st, enemy_p = tool("action.possess", {"unitId": enemy_uid}, expect_ok=False)
+    if st != 422 or enemy_p.get("error", {}).get("code") != "wrong_team":
+        fail(f"possess enemy should be 422 wrong_team: {st} {enemy_p}")
+    nc_uid = None
+    nc_err = None
+    for u in ok_tool("content.list", {"type": "units", "query": "", "limit": 500})["data"].get("items", []):
+        if u.get("playerControllable") is False:
+            st2, ncp2 = tool("debug.spawn_unit", {"type": u["name"], "team": "sharded", "x": cx - 10, "y": cy + 8, "count": 1}, expect_ok=False)
+            if st2 == 200:
+                nc_uid = ncp2["data"]["data"]["unitIds"][0]
+                break
+            nc_err = (u["name"], st2, ncp2)
+    if nc_uid is None:
+        fail(f"could not spawn a non-playerControllable unit: {nc_err}")
+    st, ncp_res = tool("action.possess", {"unitId": nc_uid}, expect_ok=False)
+    if st != 422 or ncp_res.get("error", {}).get("code") != "not_controllable":
+        fail(f"possess non-controllable should be 422 not_controllable: {st} {ncp_res}")
+    st, missing = tool("action.possess", {"unitId": 999999}, expect_ok=False)
+    if st != 404:
+        fail(f"possess missing unit should be 404: {st} {missing}")
+    ok("action.possess/release (restore controller/home + error paths)")
+
     # 10b. tech tree / waves / rules
     tech = ok_tool("content.tech_tree", {"query": "conveyor", "limit": 5})["data"]
     if tech.get("total", 0) < 1 or not tech.get("nodes"):
@@ -318,7 +426,7 @@ def main():
     if "wave" not in waves or not isinstance(waves.get("spawns"), list):
         fail(f"waves shape unexpected: {waves}")
     rules = ok_tool("game.get_rules")["data"]
-    if "infiniteResources" not in rules or "mode" not in rules:
+    if "infiniteResources" not in rules or "mode" not in rules or "possessionAllowed" not in rules:
         fail(f"rules shape unexpected: {rules}")
     ok("content.tech_tree + game.get_waves + game.get_rules")
 
@@ -612,6 +720,151 @@ def main():
     if "Inspect the core" not in json.dumps(responses.get(11)):
         fail(f"MCP prompts/get bad: {responses.get(11)}")
     ok("MCP stdio initialize/tools/list/api_search/api_invoke + resources/prompts")
+
+    # 14b. MCP Streamable HTTP transport (session management, SSE, auth, cleanup)
+    mcp_port = int(os.environ.get("MINDUCTOR_MCP_HTTP_PORT", "47640"))
+    mcp_token = "e2e-mcp-token"
+    mcp_base = f"http://127.0.0.1:{mcp_port}"
+    mcp_http_proc = subprocess.Popen(
+        [
+            bin_mcp, "--profile", "full", "--mode", "hybrid",
+            "--http", "--bind", "127.0.0.1", "--port", str(mcp_port),
+            "--token", mcp_token,
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready = False
+        end = time.time() + 8
+        while time.time() < end:
+            if mcp_http_proc.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(mcp_base + "/health", timeout=0.5) as r:
+                    if r.status == 200:
+                        ready = True
+                        break
+            except Exception:
+                time.sleep(0.15)
+        if not ready:
+            err = ""
+            try:
+                if mcp_http_proc.poll() is not None:
+                    err = mcp_http_proc.stderr.read()
+            except Exception:
+                pass
+            fail(f"MCP HTTP server did not become ready: {err[:400]}")
+
+        def mcp_http(method, path, body=None, headers=None, timeout=10):
+            data = json.dumps(body).encode() if body is not None else None
+            hdrs = {"Content-Type": "application/json"}
+            if headers:
+                hdrs.update(headers)
+            req = urllib.request.Request(mcp_base + path, data=data, method=method, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return resp.status, dict(resp.headers), resp.read().decode()
+            except urllib.error.HTTPError as e:
+                return e.code, dict(e.headers), e.read().decode()
+
+        auth = {"Authorization": "Bearer " + mcp_token}
+        # auth required
+        st, hdrs, raw = mcp_http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+        if st != 401 or "bearer" not in hdrs.get("WWW-Authenticate", hdrs.get("www-authenticate", "")).lower():
+            fail(f"MCP HTTP auth should reject unauthenticated initialize: {st} {hdrs} {raw[:200]}")
+        # initialize -> session id
+        st, hdrs, raw = mcp_http("POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "e2e-http", "version": "1"}},
+        }, auth)
+        if st != 200:
+            fail(f"MCP HTTP initialize failed: {st} {raw[:300]}")
+        sid = hdrs.get("Mcp-Session-Id") or hdrs.get("mcp-session-id")
+        if not sid:
+            fail(f"MCP HTTP initialize missing Mcp-Session-Id header: {hdrs}")
+        init_obj = json.loads(raw)
+        if init_obj.get("result", {}).get("serverInfo", {}).get("name") != "minductor":
+            fail(f"MCP HTTP initialize result bad: {init_obj}")
+        if init_obj.get("result", {}).get("protocolVersion") != "2025-03-26":
+            fail(f"MCP HTTP protocolVersion not echoed: {init_obj}")
+        sess_headers = dict(auth)
+        sess_headers["Mcp-Session-Id"] = sid
+        # notification accepted
+        st, _, raw = mcp_http("POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, sess_headers)
+        if st != 202 or raw.strip():
+            fail(f"MCP HTTP initialized notification bad: {st} {raw[:100]}")
+        # tools/list
+        st, _, raw = mcp_http("POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, sess_headers)
+        if st != 200:
+            fail(f"MCP HTTP tools/list failed: {st} {raw[:300]}")
+        tools_http = {t["name"] for t in json.loads(raw).get("result", {}).get("tools", [])}
+        if not {"api_search", "api_invoke", "game_get_state"} <= tools_http:
+            fail(f"MCP HTTP tools/list missing core tools: {sorted(tools_http)}")
+        # tools/call game_get_state
+        st, _, raw = mcp_http("POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "game_get_state", "arguments": {}},
+        }, sess_headers)
+        if st != 200 or "inGame" not in raw:
+            fail(f"MCP HTTP tools/call game_get_state failed: {st} {raw[:300]}")
+        # resources/read + prompts/get
+        st, _, raw = mcp_http("POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 4, "method": "resources/read",
+            "params": {"uri": "minductor://guide"},
+        }, sess_headers)
+        if st != 200 or "Minductor usage guide" not in raw:
+            fail(f"MCP HTTP resources/read guide failed: {st} {raw[:300]}")
+        st, _, raw = mcp_http("POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 5, "method": "prompts/get",
+            "params": {"name": "mindustry_task", "arguments": {"goal": "Check HTTP MCP"}},
+        }, sess_headers)
+        if st != 200 or "Check HTTP MCP" not in raw:
+            fail(f"MCP HTTP prompts/get failed: {st} {raw[:300]}")
+        # SSE negotiated response
+        sse_headers = dict(sess_headers)
+        sse_headers["Accept"] = "text/event-stream"
+        st, hdrs, raw = mcp_http("POST", "/mcp", {"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {}}, sse_headers)
+        ctype = hdrs.get("Content-Type", hdrs.get("content-type", ""))
+        if st != 200 or "text/event-stream" not in ctype or "event: message" not in raw or "data: {" not in raw:
+            fail(f"MCP HTTP SSE response bad: {st} {ctype} {raw[:300]}")
+        sse_data = next((ln[5:] for ln in raw.splitlines() if ln.startswith("data:")), "")
+        if "api_search" not in sse_data:
+            fail(f"MCP HTTP SSE payload missing tools: {sse_data[:200]}")
+        # missing session header
+        st, _, raw = mcp_http("POST", "/mcp", {"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}}, auth)
+        if st != 400:
+            fail(f"MCP HTTP missing session should be 400, got {st} {raw[:200]}")
+        # GET SSE stream (bounded)
+        get_headers = dict(sess_headers)
+        get_headers["Accept"] = "text/event-stream"
+        st, hdrs, raw = mcp_http("GET", "/mcp?maxSeconds=1", headers=get_headers, timeout=5)
+        ctype = hdrs.get("Content-Type", hdrs.get("content-type", ""))
+        if st != 200 or "text/event-stream" not in ctype or ": connected" not in raw:
+            fail(f"MCP HTTP GET SSE stream bad: {st} {ctype} {raw[:200]}")
+        # DELETE session -> 204, then old session rejected 404
+        st, _, raw = mcp_http("DELETE", "/mcp", headers=sess_headers)
+        if st != 204:
+            fail(f"MCP HTTP DELETE session failed: {st} {raw[:200]}")
+        st, _, raw = mcp_http("POST", "/mcp", {"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": {}}, sess_headers)
+        if st != 404:
+            fail(f"MCP HTTP terminated session should be 404, got {st} {raw[:200]}")
+        ok("MCP Streamable HTTP (auth/session/initialize/tools/resources/prompts/SSE/DELETE)")
+    finally:
+        if mcp_http_proc.poll() is None:
+            mcp_http_proc.terminate()
+            try:
+                mcp_http_proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                mcp_http_proc.kill()
+                mcp_http_proc.wait(timeout=2)
+        try:
+            mcp_http_proc.stdout.close()
+            mcp_http_proc.stderr.close()
+        except Exception:
+            pass
 
     # 15. TUI PTY smoke
     env_tui = os.environ.copy()

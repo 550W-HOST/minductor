@@ -5,6 +5,9 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 ## [Unreleased]
 
 ### Added
+- **MCP Streamable HTTP transport**: `minductor mcp --http --bind --port --token` / `minductor-mcp --http ...` while keeping stdio compatible. Implements POST `/mcp` (JSON or SSE negotiated), GET `/mcp` (bounded SSE keepalive), DELETE `/mcp` session termination, `Mcp-Session-Id` lifecycle (400 missing/404 unknown), optional Bearer auth (`--token` / `MINDUCTOR_MCP_TOKEN`, loopback-only without token), and `GET /health`; all tools/resources/prompts and profile filters shared with stdio. Unit tests + e2e coverage on isolated port 47640.
+- **Possession**: `action.possess {unitId}` and `action.release`; validates `rules.possessionAllowed`, team, self, player control and `playerControllable`, parks/restores home assistant body + controllers, cancels active ops, reports controller/target/home ids; `rules` snapshot exposes `possessionAllowed`, `unit` snapshots expose `controller`.
+- **Logic processor links**: `logic.get_links {id}` and `logic.set_links {id, links}` (mod GET/POST `/v1/logic/processors/{id}/links`, client methods), validating target buildings/range/duplicate names, rebuilding `linkMap` and executor links; `logic.get_processor` also includes `linkMap`.
 - **Game actions / queries**
   - `action.repair`: assistant moves into range and repairs damaged same-team buildings using the game's native `Building.heal()` rate; op reports healed/health/progress; supports timeout/cancel.
   - `action.research`: validates tech-tree prerequisite and research cost, deducts core items in campaign (waived in sandbox/infinite resources), unlocks content, records `rules.researched`, and emits `tech.researched`; `content.tech_tree` nodes now expose `researched` and `alwaysUnlocked`.
@@ -20,12 +23,12 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 - **Engineering**
   - `.github/workflows/ci.yml` (Temurin 17 + Rust fmt/clippy/test + Mindustry v160.8 server jar sha256 + isolated integration + artifact upload).
   - `just fmt`, `just clippy`, `just ci`; integration script supports `JAVA_HOME` (CI) and local `tools/jdk-17` layouts.
-  - Integration suite expanded to 21 checks (repair/research/factory, event hub multi-subscriber/heartbeat/filter, headless `view.get_frame` 501).
+  - Integration suite expanded to 24 checks (repair/research/factory, possess/release, logic links, event hub multi-subscriber/heartbeat/filter, MCP stdio + Streamable HTTP, headless `view.get_frame` 501).
 
 ### Notes
-- 52 daemon tools total.
+- 56 daemon tools total.
 - Desktop framebuffer capture is compile-verified and unit-tested on the daemon parsing side, but not exercised on a machine with DISPLAY/GL in this batch.
-- MCP Streamable HTTP transport is not implemented yet; see DESIGN.md roadmap for the planned transport abstraction.
+- MCP Streamable HTTP implements the core request/SSE/session/auth flow; server-initiated MCP notifications over GET SSE are keepalive-only in this batch.
 
 ## [0.1.0] - 2026-12-22 (MVP series)
 

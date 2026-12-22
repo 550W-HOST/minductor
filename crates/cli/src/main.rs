@@ -258,7 +258,7 @@ async fn run(cli: Cli) -> Result<()> {
             })
             .await
         }
-        Command::Mcp { opts } => minductor_mcp::run_stdio(opts).await,
+        Command::Mcp { opts } => minductor_mcp::run(opts).await,
         Command::Up => {
             let daemon = ensure_daemon().await?;
             let health = daemon.health().await?;
