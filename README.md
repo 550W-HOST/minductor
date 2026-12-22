@@ -77,12 +77,12 @@ MINDUCTOR_MOUNT_GAME_PORT=1 MINDUCTOR_GAME_PORT=30601 scripts/start-server.sh
 
 启用后：
 
-- mod 通过反射包装 Mindustry 的 `Net.NetProvider`，把原游戏监听移到本机随机内部端口；
-- 公共游戏端口上运行 TCP/UDP 复用器：TCP 根据首字节分流 HTTP 请求（`GET `、`POST ` 等）到内置 HTTP bridge，其余转发给游戏协议；UDP 按客户端源地址分配转发 socket 后转发给游戏端口；
+- 游戏服务器仍直接绑定公共端口（TCP+UDP），不改内部端口；
+- mod 在 `ArcNetProvider.server` 上安装 `MuxServer` 拦截 TCP accept：对每个新连接嗅探首个 HTTP 方法前缀（`GET `、`POST ` 等）；HTTP 连接转发到 mod 的 loopback 内部 HTTP bridge，其他连接**原样交回 ArcNet 现有 accept 逻辑**，因此游戏连接保持真实客户端源 IP 和原生 UDP 端点；
 - discovery 的 `httpPort` 自动写成公共游戏端口，daemon/MCP 仍按通常方式连接即可，同时玩家仍可通过同一端口加入游戏；
 - 默认关闭（不设置时仍是游戏端口 + 独立 `MINDUCTOR_PORT`）。
 
-限制/注意：依赖对 `mindustry.net.Net.provider` 私有字段的反射（已针对 v160.8 验证，升级游戏版本需回归）；经代理后游戏服务器看到的玩家 TCP 来源 IP 为 `127.0.0.1`（影响按 IP 的封禁/管理/日志）；内部游戏监听绑定在随机高端口（40000–59999），建议用防火墙限制外部访问；TCP 首包识别对延迟极高或异常客户端有边界情况；HTTP 仍需 discovery token 鉴权。已验证 `scripts/mount-smoke.sh`（HTTP health + 游戏 RegisterTCP 首包 + daemon 工具调用）以及挂载模式下的完整 30 项 e2e。
+限制/注意：依赖对 `ArcNetProvider.server` 与 `arc.net.Server` 私有字段/方法的反射（已针对 v160.8 验证，升级游戏版本需回归）；TCP 首包识别需要最多约 200ms 等待游戏客户端首包（HTTP 客户端立即识别；游戏客户端在收到 RegisterTCP 之前不会发数据，等待后原 socket 直接交给 ArcNet，源 IP 透传）；若客户端在游戏握手前发送非 HTTP 数据会被关闭；HTTP 仍需 discovery token 鉴权。已验证 `scripts/mount-smoke.sh`（HTTP health + 游戏 RegisterTCP 首包 + daemon 工具调用）、从 `127.0.0.2` 连入时游戏侧观察到原来源 IP，以及挂载模式下的完整 30 项 e2e。
 
 ### 3. 构建 Rust 工作区
 
@@ -325,7 +325,7 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 - MCP server：stdio 与 **Streamable HTTP** 双传输、search/hybrid/direct 三种模式、JSON-RPC 2.0、会话/SSE/Bearer 鉴权、HTTP 资源订阅主动推送（events/state）、资源（guide/tools/state/events）与 `mindustry_task` prompt；
 - 脚本：bootstrap / start-server / stop-server / smoke / **integration（隔离端到端）** / install（release 安装）；`.github/workflows/ci.yml`；
 - 渲染：确定性 PNG/SVG/ASCII 与单元测试；
-- 单端口复用：`MINDUCTOR_MOUNT_GAME_PORT=1` 启用实验性 `GamePortMux`（mod 内 TCP 协议分流 HTTP/游戏 + UDP 按客户端转发），处理 `Net.provider` 反射替换与内部随机游戏端口；`scripts/mount-smoke.sh` + 挂载模式下完整 30 项 e2e 验证。
+- 单端口复用：`MINDUCTOR_MOUNT_GAME_PORT=1` 启用实验性 `MuxServer`（直接绑定公共游戏端口，TCP 首包分流 HTTP 到 loopback bridge、其余连接原样交回 ArcNet 保留真实源 IP；UDP 原生不改），通过私有字段/方法反射替换 `ArcNetProvider.server`；`scripts/mount-smoke.sh` + 挂载模式下完整 30 项 e2e 验证。
 - npm 分发：`npm/minductor-mcp`（`@550w-host/minductor-mcp`，Node >=18 启动器 shim + 平台 optionalDependencies `@550w-host/minductor-mcp-<platform>`，内置 `minductor-mcp`、`minductord` 与 mod jar）；`scripts/npm-pack.sh`、`scripts/npm-smoke.sh` 本地打包/隔离冒烟；`.github/workflows/release.yml` 多平台构建（cross 处理 linux-arm64）并发布 npm + GitHub Release。
 - 测试：Rust 单元测试（daemon hub/frame/schematic diff/rate-limiter/scoped-token/bridge-refresh + MCP HTTP/subscriptions + render + TUI）+ `scripts/integration.sh` 真实游戏端到端 30 项（写动作、repair + repair_area（批量真实回血）/research/factory/clear queue/possess、payload pickup/drop（unit+building）、deconstruct_area、logic links、schematic rotate/diff、game.set_rules、config schema、事件 hub 多订阅/心跳、多 bridge 会话路由与热加载增删刷新、MCP stdio + Streamable HTTP + 资源订阅、只读/限流/scoped token（profile/sessions/per-token rate）安全 daemon、TUI PTY）。
 

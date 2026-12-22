@@ -67,9 +67,8 @@ public class MinductorMod extends Mod {
             Log.info("[minductor] HTTP bridge mounted on game port " + externalPort
                     + " (internal http=127.0.0.1:" + httpPort + ")");
         };
-        MuxNetProvider wrapper;
         try {
-            wrapper = installMuxProvider(httpPort, onMounted);
+            installMuxServer(httpPort, onMounted);
         } catch (Throwable error) {
             mounted.stop();
             throw error;
@@ -81,19 +80,17 @@ public class MinductorMod extends Mod {
         });
     }
 
-    private MuxNetProvider installMuxProvider(int httpPort, IntConsumer onMounted) throws Exception {
+    private void installMuxServer(int httpPort, IntConsumer onMounted) throws Exception {
         Net net = Vars.net;
         if (net == null) throw new IllegalStateException("Vars.net is not initialized");
         Field field = Net.class.getDeclaredField("provider");
         field.setAccessible(true);
         Object original = field.get(net);
-        if (!(original instanceof Net.NetProvider)) {
+        if (!(original instanceof mindustry.net.ArcNetProvider)) {
             throw new IllegalStateException("unexpected Net provider: " + original);
         }
-        MuxNetProvider wrapper = new MuxNetProvider((Net.NetProvider) original, httpPort, onMounted);
-        field.set(net, wrapper);
-        Log.info("[minductor] installed game-port mux NetProvider (mounting HTTP on first server host)");
-        return wrapper;
+        MuxServer.install((mindustry.net.ArcNetProvider) original, httpPort, onMounted);
+        Log.info("[minductor] installed game-port mux (HTTP on game port; game TCP/IP and UDP stay native)");
     }
 
     private static String env(String name, String fallback) {

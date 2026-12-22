@@ -412,12 +412,13 @@ daemon 支持多 bridge：默认路径来自 `MINDUCTOR_DISCOVERY`，或通过 `
 ## 8.2 单端口复用（HTTP 挂载到游戏端口）
 
 - 动机：部分 hosting 面板只开放一个公网端口（如游戏的 30601），希望同时提供 minductor HTTP bridge。
-- 实现：`MINDUCTOR_MOUNT_GAME_PORT=1` 时，mod 在 `init()`（Mindustry 绑定端口之前）启动 127.0.0.1 临时端口上的 `BridgeServer`，通过反射替换 `Net.provider` 为 `MuxNetProvider`；首次 `hostServer(port)` 时分配随机内部游戏端口（TCP+UDP 同时可用，40000–59999），调用原 `ArcNetProvider.hostServer(internalPort)`，并在公共 `port` 启动 `GamePortMux`：
-  - TCP：accept 后最多嗅探首个 HTTP 方法前缀（`GET `、`POST ` 等，200ms 超时）；匹配则转发到内部 HTTP bridge，否则转发到内部游戏端口；双向字节流透传。
-  - UDP：外部 `DatagramSocket` 接收后按客户端地址映射到独立转发 `DatagramSocket`，再发给内部游戏 UDP 端口，保证游戏侧仍看到不同客户端 UDP 端点；空闲 120s 清理。
+- 实现：`MINDUCTOR_MOUNT_GAME_PORT=1` 时，mod 在 `init()`（Mindustry 绑定端口之前）启动 127.0.0.1 临时端口上的 `BridgeServer`，通过反射将 `ArcNetProvider.server` 替换为 `MuxServer`（复制原 server 的 serializer/buffer 配置、multicast、discoveryHandler、listeners、connectFilter）：
+  - 游戏端口仍由原 ArcNet 配置直接绑定（TCP+UDP 均为公共端口，UDP 完全原生无代理）；
+  - `MuxServer.bind` 取消 selector 上的 OP_ACCEPT key，改用独立 accept 线程在公共端口接收连接；
+  - 每个新 TCP 连接分类线程最多等待约 200ms 观察首个 HTTP 方法前缀：HTTP 匹配则设置 blocking 并通过 loopback 转发到内部 HTTP bridge（只影响 HTTP 客户端）；若 200ms 内无数据（游戏客户端在收到 RegisterTCP 前不会发送应用数据）或首字节不是 HTTP，则将**原始 SocketChannel 原样**通过反射调用 `arc.net.Server.acceptOperation(channel)` 交回 ArcNet（在服务器 update 线程 drain 队列执行），因此游戏连接保留真实客户端源 IP/端口和 socket，无任何中转；
   - 启动完成后重写 discovery，`httpPort` 指向公共游戏端口（`MINDUCTOR_BIND` 作为 host 字段），daemon/MCP 无需修改即可连接。
-- 限制：反射私有字段版本敏感；玩家 TCP 源 IP 在游戏侧统一为 127.0.0.1（影响 IP 封禁/管理/日志）；内部游戏监听仍绑定通配随机端口（需防火墙保护）；首包探测对超高延迟或异常客户端可能误判；UDP 多客户端通过独立转发 socket 保持区分但增加一跳。
-- 验证：`scripts/mount-smoke.sh`（端口复用 HTTP health + 游戏 RegisterTCP 首包 + daemon `game.get_state`）以及 `MINDUCTOR_MOUNT_GAME_PORT=1` 下完整 e2e 30 项通过；默认独立端口路径继续由常规 e2e 覆盖。
+- 限制：依赖对 `ArcNetProvider.server`、`arc.net.Server` 私有字段和 `acceptOperation` 的反射，版本敏感；TCP 首包分类使游戏连接握手最多增加约 200ms（HTTP 立即识别）；若客户端在游戏握手前发送非 HTTP 数据会被关闭；HTTP 仍走 loopback 代理但不影响游戏 IP；HTTP 仍需 discovery token 鉴权。
+- 验证：`scripts/mount-smoke.sh`（端口复用 HTTP health + 游戏 RegisterTCP 首包 + daemon `game.get_state`）以及 `MINDUCTOR_MOUNT_GAME_PORT=1` 下完整 e2e 30 项通过；额外从 `127.0.0.2` 建立游戏 TCP 连接验证服务端观察到的源 IP 为 `127.0.0.2`（真实透传）；默认独立端口路径继续由常规 e2e 覆盖。
 
 ## 8.3 桌面真实帧尝试记录
 
