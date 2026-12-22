@@ -33,6 +33,7 @@ import mindustry.game.Team;
 import mindustry.game.Teams;
 import mindustry.gen.Building;
 import mindustry.gen.Groups;
+import mindustry.gen.Payloadc;
 import mindustry.gen.Unit;
 import mindustry.logic.LAssembler;
 import mindustry.logic.LExecutor;
@@ -49,6 +50,9 @@ import mindustry.world.Tile;
 import mindustry.world.blocks.logic.LogicBlock;
 import mindustry.world.blocks.logic.MemoryBlock;
 import mindustry.world.blocks.storage.CoreBlock;
+import mindustry.world.blocks.payloads.BuildPayload;
+import mindustry.world.blocks.payloads.Payload;
+import mindustry.world.blocks.payloads.UnitPayload;
 import mindustry.world.blocks.storage.CoreBlock.CoreBuild;
 import mindustry.world.blocks.units.Reconstructor;
 import mindustry.world.blocks.units.UnitAssembler;
@@ -188,12 +192,13 @@ public final class GameBridge {
     // Mod lifecycle
     // ------------------------------------------------------------------
 
-    /** Called from Mod#loadContent before content is finalized. */
-    public void loadContent() {
+    private static boolean loadContentPhase = false;
+
+    private UnitType createAgentType(boolean register) {
         UnitType base = Vars.content.unit("alpha");
         if (base == null) {
-            Log.warn("[minductor] base unit 'alpha' not found; falling back to core unit type");
-            return;
+            Log.warn("[minductor] base unit 'alpha' not found yet; will retry assistant type creation in init()");
+            return null;
         }
         try {
             UnitType type = new UnitType("minductor-alpha");
@@ -212,17 +217,49 @@ public final class GameBridge {
             type.useUnitCap = false;
             type.alwaysUnlocked = true;
             type.hidden = true;
-            Vars.content.handleContent(type);
+            // Use PayloadUnit so the assistant can use native payload mechanics.
+            type.constructor = mindustry.gen.PayloadUnit::create;
+            type.payloadCapacity = 1024f;
+            type.pickupUnits = true;
+            type.allowedInPayloads = true;
+            if (register) {
+                try {
+                    Vars.content.handleContent(type);
+                } catch (Throwable error) {
+                    Log.warn("[minductor] handleContent(agent type) failed: " + error.getMessage());
+                }
+            }
+            if (type.id < 0) {
+                // Unregistered fallback: keep a stable non-conflicting runtime id.
+                type.id = base.id;
+            }
             type.localizedName = "Minductor Agent";
             assistantType = type;
-            Log.info("[minductor] registered assistant unit type: " + type.name);
+            Log.info("[minductor] created assistant unit type: " + type.name
+                    + " payloadCapacity=" + type.payloadCapacity + " id=" + type.id);
+            return type;
         } catch (Throwable error) {
             Log.err("[minductor] failed to create assistant unit type", error);
+            return null;
         }
+    }
+
+    /** Called from Mod#loadContent before content is finalized. */
+    public void loadContent() {
+        loadContentPhase = true;
+        createAgentType(true);
+        loadContentPhase = false;
+    }
+
+    private UnitType ensureAgentType() {
+        UnitType type = assistantType;
+        if (type != null && type.payloadCapacity > 0f) return type;
+        return createAgentType(true);
     }
 
     /** Called from Mod#init after content is initialized. */
     public void init() {
+        if (assistantType == null) ensureAgentType();
         Events.run(EventType.Trigger.update, this::update);
         Events.on(EventType.WorldLoadEvent.class, event -> {
             resetWorld();
@@ -405,7 +442,7 @@ public final class GameBridge {
     private Unit spawnAssistantAt(CoreBuild core) {
         if (core == null) return null;
         Team team = core.team;
-        UnitType type = assistantType;
+        UnitType type = ensureAgentType();
         if (type == null && core.block instanceof CoreBlock) {
             type = ((CoreBlock) core.block).unitType;
         }
@@ -552,6 +589,8 @@ public final class GameBridge {
         out.put("canBuild", unit.type.buildSpeed > 0f);
         out.put("possessing", possessing);
         if (possessing && homeAssistant != null) out.put("homeAssistantId", homeAssistant.id);
+        Jval payloadState = payloadStateJson(unit);
+        for (String key : payloadState.asObject().keys()) out.put(key, payloadState.get(key));
         Vec2 target = controller == null ? null : controller.target();
         if (target != null) {
             out.put("moveTarget", Jval.newObject()
@@ -771,7 +810,8 @@ public final class GameBridge {
                 "pause", "resume", "start_wave", "attack", "follow", "configure",
                 "withdraw", "deposit", "command_units", "set_stance", "respawn",
                 "schematic_place", "repair", "research", "set_factory_plan",
-                "clear_factory_queue", "possess", "release"}) {
+                "clear_factory_queue", "possess", "release", "pickup_payload", "drop_payload",
+                "deconstruct_area"}) {
             actions.add(kind);
         }
         if (debugEnabled()) {
@@ -2263,6 +2303,16 @@ public final class GameBridge {
         volatile Building repairBuilding;
         volatile float repairStartHealth;
         volatile boolean repairArrived;
+        // payload pickup/drop
+        volatile String payloadKind;
+        volatile Unit payloadUnitTarget;
+        volatile Building payloadBuildingTarget;
+        volatile float payloadDropX;
+        volatile float payloadDropY;
+        volatile int payloadTileX;
+        volatile int payloadTileY;
+        volatile int payloadRotation;
+        volatile boolean payloadArrived;
 
         Op(String id, String kind) {
             this.id = id;
@@ -2388,6 +2438,12 @@ public final class GameBridge {
                 return createSetFactoryPlan(request);
             case "clear_factory_queue":
                 return createClearFactoryQueue(request);
+            case "pickup_payload":
+                return createPickupPayload(request);
+            case "drop_payload":
+                return createDropPayload(request);
+            case "deconstruct_area":
+                return createDeconstructArea(request);
             case "possess":
                 return createPossess(request);
             case "release":
@@ -2490,7 +2546,7 @@ public final class GameBridge {
         if (tolerance <= 0f) tolerance = 0.75f;
         int timeoutTicks = request.has("timeoutTicks")
                 ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 600))) : 600;
-        cancelOps(new String[]{"move_to", "attack", "follow", "repair"}, "superseded", "Superseded by a newer move_to");
+        cancelOps(new String[]{"move_to", "attack", "follow", "repair", "pickup_payload", "drop_payload"}, "superseded", "Superseded by a newer move_to");
         controller.setTarget(x * Vars.tilesize, y * Vars.tilesize);
         Op op = newOp("move_to", request);
         op.targetX = x;
@@ -2509,7 +2565,7 @@ public final class GameBridge {
             assistant.mineTile(null);
             assistant.mineTimer(0f);
         }
-        cancelOps(new String[]{"move_to", "follow", "attack", "mine", "repair"}, "stopped", "Cancelled by stop");
+        cancelOps(new String[]{"move_to", "follow", "attack", "mine", "repair", "pickup_payload", "drop_payload"}, "stopped", "Cancelled by stop");
         return finishImmediate("stop", "stopped", Jval.newObject());
     }
 
@@ -2639,7 +2695,7 @@ public final class GameBridge {
     private Jval createAttack(Jval request) throws ApiException {
         requireGame();
         requireAssistant();
-        cancelOps(new String[]{"move_to", "attack", "follow", "repair"}, "superseded", "Superseded by a new attack");
+        cancelOps(new String[]{"move_to", "attack", "follow", "repair", "pickup_payload", "drop_payload"}, "superseded", "Superseded by a new attack");
         Op op = newOp("attack", request);
         int timeoutTicks = request.has("timeoutTicks")
                 ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 1200))) : 1200;
@@ -2695,7 +2751,7 @@ public final class GameBridge {
         if (target == assistant) throw new ApiException(422, "bad_target", "Cannot follow the assistant itself");
         float distance = request.has("distance") ? request.getFloat("distance", 3f) : 3f;
         distance = Math.max(0.5f, Math.min(40f, distance));
-        cancelOps(new String[]{"move_to", "attack", "follow", "repair"}, "superseded", "Superseded by a new follow");
+        cancelOps(new String[]{"move_to", "attack", "follow", "repair", "pickup_payload", "drop_payload"}, "superseded", "Superseded by a new follow");
         controller.follow(target, distance * Vars.tilesize);
         Op op = newOp("follow", request);
         op.targetUnit = target;
@@ -3209,7 +3265,7 @@ public final class GameBridge {
                     .put("alreadyFull", true);
             return finishDone("repair", request, data);
         }
-        cancelOps(new String[]{"repair", "move_to", "attack", "follow"}, "superseded",
+        cancelOps(new String[]{"repair", "move_to", "attack", "follow", "pickup_payload", "drop_payload"}, "superseded",
                 "Superseded by a new repair");
         if (controller != null) controller.stop();
         controller.setTarget(target.x(), target.y());
@@ -3697,6 +3753,593 @@ public final class GameBridge {
         return finishDone("set_health", request, data);
     }
 
+    private static Jval payloadsJson(Unit unit) {
+        Jval arr = Jval.newArray();
+        if (!(unit instanceof Payloadc)) return arr;
+        Payloadc pc = (Payloadc) unit;
+        if (pc.payloads() == null) return arr;
+        for (Payload payload : pc.payloads()) {
+            if (payload == null) continue;
+            Jval item = Jval.newObject()
+                    .put("kind", payload instanceof UnitPayload ? "unit"
+                            : payload instanceof BuildPayload ? "building" : "payload")
+                    .put("size", round2(payload.size()))
+                    .put("content", payload.content() == null ? "" : payload.content().name);
+            if (payload instanceof UnitPayload) {
+                Unit carried = ((UnitPayload) payload).unit;
+                if (carried != null) {
+                    item.put("unitId", carried.id)
+                            .put("type", carried.type == null ? "" : carried.type.name)
+                            .put("team", carried.team == null ? "" : carried.team.name)
+                            .put("health", round2(carried.health))
+                            .put("maxHealth", round2(carried.maxHealth));
+                }
+            } else if (payload instanceof BuildPayload) {
+                Building carried = ((BuildPayload) payload).build;
+                if (carried != null) {
+                    item.put("buildingId", carried.id)
+                            .put("block", carried.block == null ? "" : carried.block.name)
+                            .put("team", carried.team == null ? "" : carried.team.name)
+                            .put("rotation", carried.rotation)
+                            .put("health", round2(carried.health))
+                            .put("maxHealth", round2(carried.maxHealth));
+                    try {
+                        Object cfg = carried.config();
+                        if (cfg != null) item.put("config", String.valueOf(cfg));
+                    } catch (Throwable ignored) {}
+                }
+            }
+            arr.add(item);
+        }
+        return arr;
+    }
+
+    private static Jval payloadStateJson(Unit unit) {
+        boolean canCarry = unit instanceof Payloadc;
+        Jval out = Jval.newObject().put("canCarryPayload", canCarry);
+        if (canCarry) {
+            Payloadc pc = (Payloadc) unit;
+            out.put("payloadCapacity", round2(unit.type == null ? 0f : unit.type.payloadCapacity))
+                    .put("payloadUsed", round2(pc.payloadUsed()))
+                    .put("payloadCount", pc.payloads() == null ? 0 : pc.payloads().size)
+                    .put("payloads", payloadsJson(unit));
+        } else {
+            out.put("payloadCapacity", 0).put("payloadUsed", 0).put("payloadCount", 0)
+                    .put("payloads", Jval.newArray());
+        }
+        return out;
+    }
+
+    private static String pickupFailureReason(Unit assistant, Payloadc pc, Unit targetUnit, Building targetBuilding) {
+        if (assistant.type == null || assistant.type.payloadCapacity <= 0f) {
+            return "Assistant has no payload capacity";
+        }
+        if (targetUnit != null) {
+            if (targetUnit.team != assistant.team) return "Target unit belongs to another team";
+            if (!assistant.type.pickupUnits) return "Assistant unit type cannot pick up units (pickupUnits=false)";
+            if (!targetUnit.isAI()) return "Target unit is not AI-controlled";
+            if (targetUnit.type == null || !targetUnit.type.allowedInPayloads) {
+                return "Target unit type is not allowed in payloads";
+            }
+            float need = pc.payloadUsed() + targetUnit.hitSize * targetUnit.hitSize;
+            if (need > assistant.type.payloadCapacity + 0.001f) {
+                return "Insufficient payload capacity: need " + round2(need)
+                        + " available " + round2(assistant.type.payloadCapacity - pc.payloadUsed());
+            }
+            return "canPickup(unit) returned false";
+        }
+        if (targetBuilding != null) {
+            if (targetBuilding.team != assistant.team) return "Target building belongs to another team";
+            if (targetBuilding.block == null || !targetBuilding.canPickup()) {
+                return "Target building block cannot be picked up (allowedInPayloads=false)";
+            }
+            float size = targetBuilding.block.size * (float) Vars.tilesize;
+            float need = pc.payloadUsed() + size * size;
+            if (need > assistant.type.payloadCapacity + 0.001f) {
+                return "Insufficient payload capacity: need " + round2(need)
+                        + " available " + round2(assistant.type.payloadCapacity - pc.payloadUsed());
+            }
+            return "canPickup(building) returned false";
+        }
+        return "invalid target";
+    }
+
+    private Jval createPickupPayload(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        if (!(assistant instanceof Payloadc)) {
+            throw new ApiException(422, "no_payload_capability",
+                    "Assistant unit does not implement Payloadc");
+        }
+        Payloadc pc = (Payloadc) assistant;
+        if (assistant.type == null || assistant.type.payloadCapacity <= 0f) {
+            throw new ApiException(422, "no_payload_capability",
+                    "Assistant unit type has no payload capacity");
+        }
+        Unit targetUnit = null;
+        Building targetBuilding = null;
+        String kind;
+        if (request.has("unitId")) {
+            int id = integer(request, "unitId");
+            targetUnit = findUnitById(id);
+            if (targetUnit == null || targetUnit.dead || !targetUnit.isValid()) {
+                throw new ApiException(404, "unit_not_found", "Unit not found: " + id);
+            }
+            if (targetUnit == assistant) {
+                throw new ApiException(422, "cannot_pickup_self", "Assistant cannot pick up itself");
+            }
+            kind = "unit";
+        } else if (request.has("buildingId") || (request.has("x") && request.has("y"))) {
+            targetBuilding = resolveBuilding(request, false);
+            kind = "building";
+        } else {
+            throw new ApiException(400, "bad_request", "Provide unitId, buildingId or x,y");
+        }
+        boolean canPickup = targetUnit != null ? pc.canPickup(targetUnit) : pc.canPickup(targetBuilding);
+        if (!canPickup) {
+            throw new ApiException(422, "cannot_pickup",
+                    pickupFailureReason(assistant, pc, targetUnit, targetBuilding));
+        }
+        cancelOps(new String[]{"pickup_payload", "drop_payload", "move_to", "attack", "follow", "repair"},
+                "superseded", "Superseded by a new pickup_payload");
+        if (controller != null) controller.stop();
+        float tx = targetUnit != null ? targetUnit.x : targetBuilding.x();
+        float ty = targetUnit != null ? targetUnit.y : targetBuilding.y();
+        controller.setTarget(tx, ty);
+        Op op = newOp("pickup_payload", request);
+        op.payloadKind = kind;
+        op.payloadUnitTarget = targetUnit;
+        op.payloadBuildingTarget = targetBuilding;
+        op.payloadArrived = false;
+        int timeoutTicks = request.has("timeoutTicks")
+                ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 600))) : 600;
+        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
+        Jval data = Jval.newObject()
+                .put("target", kind)
+                .put("x", round2(tile(tx)))
+                .put("y", round2(tile(ty)))
+                .put("payloadBefore", payloadStateJson(assistant));
+        if (targetUnit != null) {
+            data.put("unitId", targetUnit.id)
+                    .put("type", targetUnit.type == null ? "" : targetUnit.type.name)
+                    .put("team", targetUnit.team == null ? "" : targetUnit.team.name);
+        } else {
+            data.put("buildingId", targetBuilding.id)
+                    .put("block", targetBuilding.block == null ? "" : targetBuilding.block.name)
+                    .put("tileX", targetBuilding.tileX())
+                    .put("tileY", targetBuilding.tileY());
+        }
+        op.data = data;
+        return op.toJson();
+    }
+
+    private void updatePickupPayload(Op op, long tick) {
+        if (assistant == null || assistant.dead || !assistant.isValid()) {
+            finishOp(op, "failed", "assistant_lost", "Assistant is no longer available", op.data);
+            return;
+        }
+        if (!(assistant instanceof Payloadc)) {
+            finishOp(op, "failed", "no_payload_capability", "Assistant cannot carry payloads", op.data);
+            return;
+        }
+        Payloadc pc = (Payloadc) assistant;
+        if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+            if (controller != null) controller.stop();
+            finishOp(op, "failed", "timeout", "Payload pickup did not finish in time", op.data);
+            return;
+        }
+        if ("unit".equals(op.payloadKind)) {
+            Unit target = op.payloadUnitTarget;
+            if (target == null || target.dead || !target.isValid() || !target.isAdded()) {
+                if (controller != null) controller.stop();
+                finishOp(op, "failed", "target_gone", "Payload target unit is no longer available", op.data);
+                return;
+            }
+            if (!pc.canPickup(target)) {
+                if (controller != null) controller.stop();
+                finishOp(op, "failed", "cannot_pickup", pickupFailureReason(assistant, pc, target, null), op.data);
+                return;
+            }
+            float range = Math.max(Vars.tilesize * 2.5f, target.hitSize + Vars.tilesize);
+            float distance = (float) Math.hypot(target.x - assistant.x, target.y - assistant.y);
+            if (!op.payloadArrived) {
+                if (distance <= range) {
+                    if (controller != null) controller.stop();
+                    op.payloadArrived = true;
+                } else {
+                    if (controller != null) controller.setTarget(target.x, target.y);
+                }
+            }
+            if (distance <= range + Vars.tilesize) {
+                Jval before = payloadStateJson(assistant);
+                int targetId = target.id;
+                String targetType = target.type == null ? "" : target.type.name;
+                try {
+                    pc.pickup(target);
+                } catch (Throwable error) {
+                    if (controller != null) controller.stop();
+                    finishOp(op, "failed", "pickup_failed", "Native unit pickup failed: " + error.getMessage(), op.data);
+                    return;
+                }
+                if (controller != null) controller.stop();
+                Jval after = payloadStateJson(assistant);
+                Jval data = Jval.newObject()
+                        .put("picked", "unit")
+                        .put("unitId", targetId)
+                        .put("type", targetType)
+                        .put("payloadBefore", before)
+                        .put("payloadAfter", after)
+                        .put("payloadUsedAfter", after.get("payloadUsed"))
+                        .put("payloadCount", after.get("payloadCount"));
+                addEvent("payload.picked", Jval.newObject()
+                        .put("kind", "unit").put("unitId", targetId).put("type", targetType));
+                finishOp(op, "done", null, null, data);
+            }
+            return;
+        }
+        if ("building".equals(op.payloadKind)) {
+            Building target = op.payloadBuildingTarget;
+            if (target == null || target.dead || !target.isValid() || target.tile == null
+                    || target.tile.build != target) {
+                if (controller != null) controller.stop();
+                finishOp(op, "failed", "target_gone", "Payload target building is no longer available", op.data);
+                return;
+            }
+            if (!pc.canPickup(target)) {
+                if (controller != null) controller.stop();
+                finishOp(op, "failed", "cannot_pickup", pickupFailureReason(assistant, pc, null, target), op.data);
+                return;
+            }
+            int size = target.block == null ? 1 : target.block.size;
+            float range = Math.max(Vars.tilesize * 3f, size * (float) Vars.tilesize);
+            float distance = (float) Math.hypot(target.x() - assistant.x, target.y() - assistant.y);
+            if (!op.payloadArrived) {
+                if (distance <= range) {
+                    if (controller != null) controller.stop();
+                    op.payloadArrived = true;
+                } else {
+                    if (controller != null) controller.setTarget(target.x(), target.y());
+                }
+            }
+            if (distance <= range + Vars.tilesize) {
+                Jval before = payloadStateJson(assistant);
+                int targetId = target.id;
+                String blockName = target.block == null ? "" : target.block.name;
+                int tileX = target.tileX();
+                int tileY = target.tileY();
+                try {
+                    pc.pickup(target);
+                } catch (Throwable error) {
+                    if (controller != null) controller.stop();
+                    finishOp(op, "failed", "pickup_failed", "Native building pickup failed: " + error.getMessage(), op.data);
+                    return;
+                }
+                if (controller != null) controller.stop();
+                Jval after = payloadStateJson(assistant);
+                Jval data = Jval.newObject()
+                        .put("picked", "building")
+                        .put("buildingId", targetId)
+                        .put("block", blockName)
+                        .put("x", tileX)
+                        .put("y", tileY)
+                        .put("payloadBefore", before)
+                        .put("payloadAfter", after)
+                        .put("payloadUsedAfter", after.get("payloadUsed"))
+                        .put("payloadCount", after.get("payloadCount"));
+                addEvent("payload.picked", Jval.newObject()
+                        .put("kind", "building").put("buildingId", targetId).put("block", blockName));
+                finishOp(op, "done", null, null, data);
+            }
+        }
+    }
+
+    private Jval createDropPayload(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        if (!(assistant instanceof Payloadc)) {
+            throw new ApiException(422, "no_payload_capability",
+                    "Assistant unit does not implement Payloadc");
+        }
+        Payloadc pc = (Payloadc) assistant;
+        if (!pc.hasPayload() || pc.payloads() == null || pc.payloads().isEmpty()) {
+            throw new ApiException(422, "no_payload", "Assistant is not carrying any payload");
+        }
+        Payload payload = pc.payloads().peek();
+        if (payload == null) throw new ApiException(422, "no_payload", "Assistant payload is empty");
+        int rotation = 0;
+        int tileX;
+        int tileY;
+        float dropPxX;
+        float dropPxY;
+        String kind;
+        Jval targetData;
+        if (payload instanceof BuildPayload) {
+            BuildPayload bp = (BuildPayload) payload;
+            Block block = bp.block();
+            if (block == null) throw new ApiException(422, "unsupported_payload", "Build payload has no block");
+            kind = "building";
+            rotation = request.has("rotation") ? request.getInt("rotation", 0) : 0;
+            rotation = ((rotation % 4) + 4) % 4;
+            if (request.has("x") && request.has("y")) {
+                tileX = request.getInt("x", -1);
+                tileY = request.getInt("y", -1);
+            } else {
+                tileX = mindustry.core.World.toTile(assistant.x - block.offset);
+                tileY = mindustry.core.World.toTile(assistant.y - block.offset);
+            }
+            if (tileX < 0 || tileY < 0 || tileX + block.size > Vars.world.width()
+                    || tileY + block.size > Vars.world.height()) {
+                throw new ApiException(400, "out_of_bounds", "Drop position is outside the map");
+            }
+            if (!Build.validPlace(block, assistant.team, tileX, tileY, rotation, false)) {
+                throw new ApiException(422, "invalid_drop",
+                        "Cannot place " + block.name + " at " + tileX + "," + tileY
+                                + " (occupied, blocked terrain or invalid placement)");
+            }
+            // Native dropBlock computes World.toTile(assistant.x - block.offset)
+            // using rounding, so target x = tileX * tilesize + block.offset.
+            dropPxX = tileX * (float) Vars.tilesize + block.offset;
+            dropPxY = tileY * (float) Vars.tilesize + block.offset;
+            targetData = Jval.newObject().put("target", "building").put("block", block.name)
+                    .put("x", tileX).put("y", tileY).put("rotation", rotation);
+        } else if (payload instanceof UnitPayload) {
+            UnitPayload up = (UnitPayload) payload;
+            Unit carried = up.unit;
+            if (carried == null || carried.dead) {
+                throw new ApiException(422, "unsupported_payload", "Unit payload is empty or dead");
+            }
+            kind = "unit";
+            if (request.has("x") && request.has("y")) {
+                tileX = request.getInt("x", -1);
+                tileY = request.getInt("y", -1);
+            } else {
+                tileX = (int) Math.floor(tile(assistant.x));
+                tileY = (int) Math.floor(tile(assistant.y));
+            }
+            if (!inBounds(tileX, tileY)) {
+                throw new ApiException(400, "out_of_bounds", "Drop position is outside the map");
+            }
+            if (!carried.canPass(tileX, tileY)) {
+                throw new ApiException(422, "invalid_drop",
+                        "Unit cannot be dropped at " + tileX + "," + tileY);
+            }
+            dropPxX = tileX * (float) Vars.tilesize;
+            dropPxY = tileY * (float) Vars.tilesize;
+            targetData = Jval.newObject().put("target", "unit")
+                    .put("type", carried.type == null ? "" : carried.type.name)
+                    .put("x", tileX).put("y", tileY);
+        } else {
+            throw new ApiException(422, "unsupported_payload", "Unsupported payload type");
+        }
+        cancelOps(new String[]{"drop_payload", "pickup_payload", "move_to", "attack", "follow", "repair"},
+                "superseded", "Superseded by a new drop_payload");
+        if (controller != null) controller.stop();
+        controller.setTarget(dropPxX, dropPxY);
+        Op op = newOp("drop_payload", request);
+        op.payloadKind = kind;
+        op.payloadArrived = false;
+        op.payloadDropX = dropPxX;
+        op.payloadDropY = dropPxY;
+        op.payloadTileX = tileX;
+        op.payloadTileY = tileY;
+        op.payloadRotation = rotation;
+        int timeoutTicks = request.has("timeoutTicks")
+                ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 600))) : 600;
+        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
+        Jval data = Jval.newObject();
+        for (String key : targetData.asObject().keys()) data.put(key, targetData.get(key));
+        data.put("payloadBefore", payloadStateJson(assistant));
+        op.data = data;
+        return op.toJson();
+    }
+
+    private void updateDropPayload(Op op, long tick) {
+        if (assistant == null || assistant.dead || !assistant.isValid()) {
+            finishOp(op, "failed", "assistant_lost", "Assistant is no longer available", op.data);
+            return;
+        }
+        if (!(assistant instanceof Payloadc)) {
+            finishOp(op, "failed", "no_payload_capability", "Assistant cannot carry payloads", op.data);
+            return;
+        }
+        Payloadc pc = (Payloadc) assistant;
+        if (!pc.hasPayload() || pc.payloads() == null || pc.payloads().isEmpty()) {
+            finishOp(op, "failed", "no_payload", "Assistant is no longer carrying a payload", op.data);
+            return;
+        }
+        if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+            if (controller != null) controller.stop();
+            finishOp(op, "failed", "timeout", "Payload drop did not finish in time", op.data);
+            return;
+        }
+        float distance = (float) Math.hypot(assistant.x - op.payloadDropX, assistant.y - op.payloadDropY);
+        float range = Vars.tilesize * 0.35f;
+        if (!op.payloadArrived) {
+            if (distance <= range) {
+                if (controller != null) controller.stop();
+                op.payloadArrived = true;
+            } else {
+                if (controller != null) controller.setTarget(op.payloadDropX, op.payloadDropY);
+                return;
+            }
+        }
+        if (distance <= range + 0.5f) {
+            Jval before = payloadStateJson(assistant);
+            boolean dropped;
+            try {
+                dropped = pc.dropLastPayload();
+            } catch (Throwable error) {
+                if (controller != null) controller.stop();
+                finishOp(op, "failed", "drop_failed", "Native payload drop failed: " + error.getMessage(), op.data);
+                return;
+            }
+            if (controller != null) controller.stop();
+            if (!dropped) {
+                finishOp(op, "failed", "invalid_drop",
+                        "Payload cannot be dropped at target position (occupied or invalid)", op.data);
+                return;
+            }
+            Jval after = payloadStateJson(assistant);
+            Jval data = Jval.newObject()
+                    .put("dropped", true)
+                    .put("target", op.payloadKind)
+                    .put("x", op.payloadTileX)
+                    .put("y", op.payloadTileY)
+                    .put("rotation", op.payloadRotation)
+                    .put("payloadBefore", before)
+                    .put("payloadAfter", after)
+                    .put("payloadUsedAfter", after.get("payloadUsed"))
+                    .put("payloadCount", after.get("payloadCount"))
+                    .put("payloadsAfter", after.get("payloads"));
+            addEvent("payload.dropped", Jval.newObject()
+                    .put("kind", op.payloadKind)
+                    .put("x", op.payloadTileX)
+                    .put("y", op.payloadTileY));
+            finishOp(op, "done", null, null, data);
+        }
+    }
+
+    private Jval createDeconstructArea(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        int x = integer(request, "x");
+        int y = integer(request, "y");
+        int w = integer(request, "w");
+        int h = integer(request, "h");
+        if (w <= 0 || h <= 0) throw new ApiException(400, "bad_request", "w and h must be positive");
+        if (w > 64 || h > 64 || w * h > 4096) {
+            throw new ApiException(422, "area_too_large", "Area must be at most 64x64 and 4096 tiles");
+        }
+        if (x < 0 || y < 0 || x + w > Vars.world.width() || y + h > Vars.world.height()) {
+            throw new ApiException(400, "out_of_bounds", "Area is outside the map bounds");
+        }
+        boolean allowPartial = request.has("allowPartial") && !request.get("allowPartial").isNull()
+                && request.get("allowPartial").asBool();
+        List<Jval> valid = new ArrayList<>();
+        Jval skipped = Jval.newArray();
+        boolean truncated = false;
+        for (int ty = y; ty < y + h; ty++) {
+            for (int tx = x; tx < x + w; tx++) {
+                Tile tile = Vars.world.tile(tx, ty);
+                if (tile == null || tile.build == null || tile.block() == Blocks.air) continue;
+                Building building = tile.build;
+                if (building.tileX() != tx || building.tileY() != ty) continue;
+                String blockName = building.block == null ? "" : building.block.name;
+                if (valid.size() >= 64) {
+                    truncated = true;
+                    continue;
+                }
+                if (!Build.validBreak(assistant.team, tx, ty)) {
+                    skipped.add(Jval.newObject().put("x", tx).put("y", ty).put("block", blockName)
+                            .put("reason", "invalid_break"));
+                    continue;
+                }
+                if (assistant.plans != null) {
+                    boolean alreadyQueued = false;
+                    for (BuildPlan plan : assistant.plans()) {
+                        if (plan.x == tx && plan.y == ty && plan.breaking) {
+                            alreadyQueued = true;
+                            break;
+                        }
+                    }
+                    if (alreadyQueued) {
+                        skipped.add(Jval.newObject().put("x", tx).put("y", ty).put("block", blockName)
+                                .put("reason", "already_queued"));
+                        continue;
+                    }
+                }
+                valid.add(Jval.newObject().put("x", tx).put("y", ty).put("block", blockName));
+            }
+        }
+        if (!allowPartial && !skipped.asArray().isEmpty()) {
+            Jval first = skipped.asArray().get(0);
+            throw new ApiException(422, "invalid_target",
+                    "Cannot deconstruct " + first.getString("block", "building") + " at "
+                            + first.getInt("x", 0) + "," + first.getInt("y", 0)
+                            + " (use allowPartial=true to skip invalid targets)");
+        }
+        if (valid.isEmpty()) {
+            Jval data = Jval.newObject().put("deconstructed", true).put("count", 0)
+                    .put("targets", Jval.newArray()).put("skipped", skipped)
+                    .put("skippedCount", skipped.asArray().size).put("truncated", truncated);
+            return finishDone("deconstruct_area", request, data);
+        }
+        Jval targets = Jval.newArray();
+        for (Jval item : valid) {
+            int tx = item.getInt("x", 0);
+            int ty = item.getInt("y", 0);
+            assistant.addBuild(new BuildPlan(tx, ty));
+            targets.add(item);
+        }
+        Op op = newOp("deconstruct_area", request);
+        op.targets = targets;
+        int timeoutTicks = request.has("timeoutTicks")
+                ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 2400))) : 2400;
+        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
+        op.data = Jval.newObject()
+                .put("targets", targets)
+                .put("count", targets.asArray().size)
+                .put("skipped", skipped)
+                .put("skippedCount", skipped.asArray().size)
+                .put("allowPartial", allowPartial)
+                .put("truncated", truncated);
+        return op.toJson();
+    }
+
+    private void updateDeconstructArea(Op op, long tick) {
+        if (op.targets == null) {
+            finishOp(op, "failed", "internal_error", "Area op has no targets", op.data);
+            return;
+        }
+        boolean remaining = false;
+        boolean dropped = false;
+        Jval results = Jval.newArray();
+        for (Jval target : op.targets.asArray()) {
+            int x = target.getInt("x", 0);
+            int y = target.getInt("y", 0);
+            String block = target.getString("block", "");
+            boolean stillThere = false;
+            if (inBounds(x, y)) {
+                Tile tile = Vars.world.tile(x, y);
+                if (tile != null && tile.block() != Blocks.air) {
+                    stillThere = true;
+                    remaining = true;
+                    if (findPlan(x, y, null) == null) dropped = true;
+                }
+            }
+            results.add(Jval.newObject().put("x", x).put("y", y).put("block", block)
+                    .put("status", stillThere ? "pending" : "done"));
+        }
+        Jval skipped = op.data == null ? Jval.newArray() : op.data.get("skipped");
+        if (skipped == null || skipped.isNull()) skipped = Jval.newArray();
+        if (dropped) {
+            Jval data = Jval.newObject().put("deconstructed", false).put("partial", true)
+                    .put("targets", results).put("skipped", skipped)
+                    .put("skippedCount", skipped.asArray().size)
+                    .put("count", op.targets.asArray().size);
+            finishOp(op, "failed", "deconstruct_dropped",
+                    "One or more deconstruct plans were dropped by the game", data);
+        } else if (!remaining) {
+            Jval data = Jval.newObject().put("deconstructed", true)
+                    .put("targets", results).put("skipped", skipped)
+                    .put("skippedCount", skipped.asArray().size)
+                    .put("count", op.targets.asArray().size);
+            finishOp(op, "done", null, null, data);
+        } else if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+            Jval pending = Jval.newArray();
+            for (Jval item : results.asArray()) {
+                if ("pending".equals(item.getString("status", ""))) pending.add(item);
+            }
+            Jval data = Jval.newObject().put("deconstructed", false).put("partial", true)
+                    .put("targets", results).put("pending", pending)
+                    .put("skipped", skipped)
+                    .put("skippedCount", skipped.asArray().size);
+            finishOp(op, "failed", "timeout", "Area deconstruct did not finish in time", data);
+        } else {
+            emitProgress(op, 0.5f);
+        }
+    }
+
     private Jval createBuild(Jval request) throws ApiException {
         requireGame();
         requireAssistant();
@@ -3850,6 +4493,9 @@ public final class GameBridge {
                     case "deconstruct":
                         updateDeconstruct(op, tick);
                         break;
+                    case "deconstruct_area":
+                        updateDeconstructArea(op, tick);
+                        break;
                     case "mine":
                         updateMine(op, tick);
                         break;
@@ -3864,6 +4510,12 @@ public final class GameBridge {
                         break;
                     case "repair":
                         updateRepair(op, tick);
+                        break;
+                    case "pickup_payload":
+                        updatePickupPayload(op, tick);
+                        break;
+                    case "drop_payload":
+                        updateDropPayload(op, tick);
                         break;
                     default:
                         break;
@@ -4101,6 +4753,10 @@ public final class GameBridge {
             case "repair":
                 if (controller != null) controller.stop();
                 break;
+            case "pickup_payload":
+            case "drop_payload":
+                if (controller != null) controller.stop();
+                break;
             case "mine":
                 if (assistant != null && assistant.mineTile == op.mineTile) {
                     assistant.mineTile(null);
@@ -4111,6 +4767,7 @@ public final class GameBridge {
                 if (assistant != null) assistant.removeBuild(op.buildX, op.buildY, false);
                 break;
             case "deconstruct":
+            case "deconstruct_area":
                 if (assistant != null && op.targets != null) {
                     for (Jval target : op.targets.asArray()) {
                         assistant.removeBuild(target.getInt("x", 0), target.getInt("y", 0), false);

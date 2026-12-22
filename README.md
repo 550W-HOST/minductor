@@ -193,7 +193,7 @@ minductor mcp --http --bind 127.0.0.1 --port 8765 --token my-secret --profile bu
 | `world` | `world.get_tile`, `world.query_area` | tile/区域快照 |
 | `entity` | `entity.list_units`, `entity.get_unit`, `entity.list_buildings`, `entity.get_building`, `entity.get_config_schema` | 单位/建筑实体与可配置方块 schema/选项 |
 | `content` | `content.list`, `content.get`, `content.tech_tree` | 方块/物品/液体/单位目录与科技树 |
-| `action` | `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.stop`, `action.configure`, `action.withdraw`, `action.deposit`, `action.respawn`, `action.repair`, `action.research`, `action.set_factory_plan`, `action.clear_factory_queue`, `action.possess`, `action.release`, `action.get`, `action.cancel`, `action.list` | 助手/建筑/经济/研究/工厂计划/附身操作队列 |
+| `action` | `action.move_to`, `action.build`, `action.deconstruct`, `action.deconstruct_area`, `action.mine`, `action.stop`, `action.configure`, `action.withdraw`, `action.deposit`, `action.respawn`, `action.repair`, `action.research`, `action.set_factory_plan`, `action.clear_factory_queue`, `action.pickup_payload`, `action.drop_payload`, `action.possess`, `action.release`, `action.get`, `action.cancel`, `action.list` | 助手/建筑/经济/研究/工厂计划/附身/Payload/区域操作队列 |
 | `military` | `military.attack`, `military.follow`, `military.command_units`, `military.set_stance` | 战斗、跟随与团队单位指挥 |
 | `logic` | `logic.list_processors`, `logic.get_processor`, `logic.set_code`, `logic.validate_mlog`, `logic.get_links`, `logic.set_links`, `logic.list_memories`, `logic.read_memory`, `logic.write_memory` | Mindustry Logic (mlog) 处理器、链接与 memory cell/bank |
 | `schematic` | `schematic.info`, `schematic.export`, `schematic.rotate`, `schematic.diff`, `schematic.place` | `.msch` 解析、区域导出、四向旋转、tile 级差异对比、队列/即时放置 |
@@ -212,7 +212,7 @@ Profile：
 - `admin` = `full` + `debug`
 - 未指定 profile 时不过滤（全部工具）；未知 profile 返回 400。
 
-当前共 61 个工具；`debug` 类动作在 mod 侧默认关闭，只有启动服务器时设置 `MINDUCTOR_ENABLE_DEBUG=1` 才允许执行（工具仍可列出，调用返回 403 `debug_disabled`）。
+当前共 64 个工具；`debug` 类动作在 mod 侧默认关闭，只有启动服务器时设置 `MINDUCTOR_ENABLE_DEBUG=1` 才允许执行（工具仍可列出，调用返回 403 `debug_disabled`）。
 
 `include` / `exclude` 可匹配分类名、精确工具名或 `前缀.*`；过滤在 `/v1/tools` 与 `/v1/tools/call` 都会执行，拒绝返回 403 `tool_not_allowed`。
 
@@ -275,12 +275,12 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 当前已完成：
 
 - Java 17 mod（真实 Mindustry v160.8 headless 验证）：HTTP 查询、动作队列（移动/建造/拆除/采矿/攻击/跟随/配置/存取/指挥/复活/修复/研究/工厂计划/放置 schematic）、事件流、mlog 校验/加载、memory cell 读写、科技树/波次/规则查询、debug 动作（give/spawn_unit/damage_building/set_health）、桌面 framebuffer 抓帧代码路径与 discovery；
-- Rust daemon：**61 个工具**注册/搜索/profile/include/exclude、daemon 事件 hub（ring buffer + 多订阅 fan-out + sessionId/重连/游标/回放/心跳）、示意渲染、`view.get_frame` 桌面帧解析、schematic 旋转/差异、白名单 `game.set_rules`、只读模式/限流/scoped token（per-token 限流 + session 限制）、多 bridge 会话路由与热加载（`/v1/sessions` + `/v1/sessions/refresh` + 每 bridge 独立事件 hub）；
+- Rust daemon：**64 个工具**注册/搜索/profile/include/exclude、daemon 事件 hub（ring buffer + 多订阅 fan-out + sessionId/重连/游标/回放/心跳）、示意渲染、`view.get_frame` 桌面帧解析、schematic 旋转/差异、白名单 `game.set_rules`、只读模式/限流/scoped token（per-token 限流 + session 限制）、多 bridge 会话路由与热加载（`/v1/sessions` + `/v1/sessions/refresh` + 每 bridge 独立事件 hub）；
 - Rust CLI：daemon/status/doctor/api/state/view/mcp/up/down/sessions + `--session`/`--read-only`/`--rate-limit` + **TUI 调试控制台（键盘 + 鼠标）**；
 - MCP server：stdio 与 **Streamable HTTP** 双传输、search/hybrid/direct 三种模式、JSON-RPC 2.0、会话/SSE/Bearer 鉴权、HTTP 资源订阅主动推送（events/state）、资源（guide/tools/state/events）与 `mindustry_task` prompt；
 - 脚本：bootstrap / start-server / stop-server / smoke / **integration（隔离端到端）** / install（release 安装）；`.github/workflows/ci.yml`；
 - 渲染：确定性 PNG/SVG/ASCII 与单元测试；
-- 测试：Rust 单元测试（daemon hub/frame/schematic diff/rate-limiter/scoped-token/bridge-refresh + MCP HTTP/subscriptions + render + TUI）+ `scripts/integration.sh` 真实游戏端到端 27 项（写动作、repair/research/factory/clear queue/possess、logic links、schematic rotate/diff、game.set_rules、config schema、事件 hub 多订阅/心跳、多 bridge 会话路由与热加载增删刷新、MCP stdio + Streamable HTTP + 资源订阅、只读/限流/scoped token（profile/sessions/per-token rate）安全 daemon、TUI PTY）。
+- 测试：Rust 单元测试（daemon hub/frame/schematic diff/rate-limiter/scoped-token/bridge-refresh + MCP HTTP/subscriptions + render + TUI）+ `scripts/integration.sh` 真实游戏端到端 29 项（写动作、repair/research/factory/clear queue/possess、payload pickup/drop（unit+building）、deconstruct_area、logic links、schematic rotate/diff、game.set_rules、config schema、事件 hub 多订阅/心跳、多 bridge 会话路由与热加载增删刷新、MCP stdio + Streamable HTTP + 资源订阅、只读/限流/scoped token（profile/sessions/per-token rate）安全 daemon、TUI PTY）。
 
 后续方向：桌面真机帧捕获验证（当前环境缺 Xvfb/桌面 jar 未实测）、更多工厂/物流队列操作、状态增量订阅、动作编排器、OAuth/配额与跨节点多会话。
 

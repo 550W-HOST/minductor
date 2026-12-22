@@ -112,6 +112,8 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 - `research {name}`：查找内容与 TechNode，校验父节点前置（campaign 下要求已解锁/已研究，sandbox 下内容视为可用），按 `node.requirements`/`content.researchRequirements()` 计算成本；campaign 且非 infiniteResources 时从 core 扣除资源，sandbox/infiniteResources 时 `costWaived=true`；调用 `UnlockableContent.unlock()`、加入 `rules.researched`，并触发 `tech.researched` 事件；重复调用返回 `alreadyResearched`。
 - `set_factory_plan {buildingId?|x,y, plan?|tier?|unit?}`：为 `UnitFactory`/`UnitAssembler` 选择生产计划（index/tier 或 unit 名）；Reconstructor 返回 `not_plan_configurable`（升级由 payload 单位决定）。
 - `clear_factory_queue {buildingId?|x,y}`：校验同队/交互范围/建筑类型；UnitFactory 置 `currentPlan=-1`，UnitAssembler 清空 payload 队列与 progress；返回 `{before,after,cleared,factory}` 并触发 `factory.queue_cleared`；Reconstructor 返回 422 `not_supported`，其它建筑 422 `not_factory`。
+- `pickup_payload {unitId?|buildingId?|x,y, timeoutTicks?}` / `drop_payload {x?,y?,rotation?,timeoutTicks?}`：assistant 类型通过 `PayloadUnit` 构造并设置 `payloadCapacity=1024`（4x4 tiles^2）、`pickupUnits=true`、`allowedInPayloads=true`。pickup 校验 `instanceof Payloadc`/容量/同队/`playerControllable`-无关的乘员条件（unit AI + allowedInPayloads + pickupUnits；building canPickup/allowedInPayloads），移动至交互范围后调用原生 `Payloadc.pickup(unit/building)`；不接受自己（`cannot_pickup_self`）、异队/超容/不可拾取（`cannot_pickup`）、缺失目标（404）。drop 取最近 payload，校验地图边界/`Build.validPlace`（建筑，含旋转/不重叠）或 `Unit.canPass`（单位，含落点 tile），移动至精确落点（`World.toTile` 是 round，因此目标像素 = tile*tilesize + block.offset / 对单位 tile*tilesize）后调用原生 `dropLastPayload()`，失败返回 422 `invalid_drop`/`out_of_bounds`。op 返回 `payloadBefore/payloadAfter`（canCarry/payloadCapacity/payloadUsed/payloadCount/payloads[]），触发 `payload.picked`/`payload.dropped` 事件；timeout/cancel 可用。
+- `deconstruct_area {x,y,w,h,allowPartial?,timeoutTicks?}`：区域限制 64x64/4096 tiles、最多 64 个建筑 origin；逐建筑 `Build.validBreak` + 已排队检查；`allowPartial=false` 遇无效目标 422 `invalid_target`，true 时跳过并列出 `skipped[{x,y,block,reason}]`；空区域立即 done count=0；op 返回逐项 `targets[{x,y,block,status}]`、`pending/skipped`，支持 timeout/取消（同类 op 清理 BuildPlan）。
 - `possess {unitId}`：校验 `rules.possessionAllowed`、同队、非自身、非玩家控制、`unit.type.playerControllable`；取消当前 assistant 活跃 op，保存原 assistant body/`AssistantController` 与目标原 controller，将 `assistant` 切换到目标并挂新 `AssistantController`；数据返回 `unitId/type/homeAssistantId/previousController`。
 - `release`：取消活跃 op，恢复被附身单位原 controller/AI（或 resetController），恢复停靠的 home body 与其 controller（若 home 丢失则在 core 重新生成），返回 `assistantId/restoredController/restoredHome`；未附身返回 409 `not_possessing`。
 - `damage_building {buildingId?|x,y, amount?}` / `set_health {buildingId?|x,y, health}`：仅 `MINDUCTOR_ENABLE_DEBUG=1`，用于修复测试。
@@ -257,6 +259,9 @@ allowed(tool) = profile_allows(category)
 | `action.research` | action | write | `{name}` → 校验前置/扣费/解锁，返回 researched/costWaived/deducted |
 | `action.set_factory_plan` | action | write | `{buildingId?\|x,y, plan?\|tier?\|unit?}` → UnitFactory/UnitAssembler 计划 |
 | `action.clear_factory_queue` | action | write | `{buildingId?\|x,y}` → 清空 UnitFactory/UnitAssembler 队列并返回 before/after |
+| `action.pickup_payload` | action | write | `{unitId?\|buildingId?\|x,y, timeoutTicks?}` → 原生 Payloadc 拾取单位/建筑并校验容量/范围 |
+| `action.drop_payload` | action | write | `{x?,y?,rotation?,timeoutTicks?}` → 校验落点后原生 dropLastPayload，返回 before/after |
+| `action.deconstruct_area` | action | write | `{x,y,w,h,allowPartial?,timeoutTicks?}` → 区域批量拆除（≤64 targets，逐项结果/skipped） |
 | `action.possess` | action | write | `{unitId}` → 附身同队可操控单位（rules.possessionAllowed），保存 home body/原 controller |
 | `action.release` | action | write | `{}` → 恢复原 controller/AI + 恢复或重生 assistant body |
 | `action.get` | action | read | `{opId\|op_id}` |
@@ -401,6 +406,10 @@ daemon 支持多 bridge：默认路径来自 `MINDUCTOR_DISCOVERY`，或通过 `
 - stdout 只输出协议 JSON，所有日志写 stderr。
 - 资源：`minductor://guide`（使用指南 markdown）、`minductor://tools`（当前允许工具索引 JSON）、`minductor://state`（实时 `game.get_state`）、`minductor://events`（`events.watch since=0 max=50`）；`resources/read` 对 live 资源按当前 profile/include/exclude 调用 daemon 工具并在不允许时返回错误。
 - Prompt：`prompts/list` 提供 `mindustry_task`（参数 `goal`），`prompts/get` 返回带搜索优先流程与当前 profile/mode 的 user message。
+
+## 8.3 桌面真实帧尝试记录
+
+- 当前 CI/开发机无 `Xvfb`/`xvfb-run`，工具链只有 `server-release.jar`（无桌面 Mindustry jar），故未能进行桌面 GL/framebuffer 实测；headless 下 `view.get_frame` 仍固定 501，桌面代码路径（`/v1/frame` + ScreenUtils/Pixmap + daemon 解析）保持编译与单测通过。在有 DISPLAY/Xvfb 与桌面 jar 的环境可按 mod `GET /v1/frame?format=png` 与 `minductor api call view.get_frame` 验证。
 
 ## 9. TUI 调试控制台
 

@@ -1184,6 +1184,54 @@ fn build_registry() -> Vec<ToolSpec> {
             vec![json!({"buildingId": 42})],
         ),
         spec(
+            "action.pickup_payload", "action", "Pick up a unit or building payload",
+            "Moves the assistant into interaction range and uses native Mindustry Payloadc mechanics to pick up a same-team allowed unit (pickupUnits=true) or pickupable building, validating payload capacity and agent payload capability.",
+            "write",
+            schema_object(
+                json!({
+                    "unitId": prop("integer", "Unit id to pick up"),
+                    "buildingId": prop("integer", "Building id to pick up"),
+                    "x": prop("integer", "Building tile x"),
+                    "y": prop("integer", "Building tile y"),
+                    "timeoutTicks": {"type": "integer", "default": 600}
+                }),
+                vec![],
+            ),
+            vec![json!({"unitId": 123}), json!({"buildingId": 42}), json!({"x": 112, "y": 73})],
+        ),
+        spec(
+            "action.deconstruct_area", "action", "Queue deconstruct for an area",
+            "Collects building origins inside {x,y,w,h} (max 64x64/4096 tiles, up to 64 targets), validates each target, and queues deconstruct BuildPlans as one op. allowPartial=true skips invalid/queued targets; returns per-target results and skipped list.",
+            "write",
+            schema_object(
+                json!({
+                    "x": prop("integer", "Area left tile x"),
+                    "y": prop("integer", "Area top tile y"),
+                    "w": prop("integer", "Area width in tiles (<=64)"),
+                    "h": prop("integer", "Area height in tiles (<=64)"),
+                    "allowPartial": {"type": "boolean", "default": false},
+                    "timeoutTicks": {"type": "integer", "default": 2400}
+                }),
+                vec!["x", "y", "w", "h"],
+            ),
+            vec![json!({"x": 108, "y": 70, "w": 8, "h": 8})],
+        ),
+        spec(
+            "action.drop_payload", "action", "Drop carried payload",
+            "Moves the assistant to the target tile and drops its carried unit/building payload using native dropLastPayload, validating map bounds, block placement/non-overlap or unit passability and rotation.",
+            "write",
+            schema_object(
+                json!({
+                    "x": prop("integer", "Target tile x (defaults to assistant tile/position)"),
+                    "y": prop("integer", "Target tile y"),
+                    "rotation": {"type": "integer", "description": "Building rotation 0..3 (optional)"},
+                    "timeoutTicks": {"type": "integer", "default": 600}
+                }),
+                vec![],
+            ),
+            vec![json!({"x": 112, "y": 73, "rotation": 0})],
+        ),
+        spec(
             "military.attack", "military", "Attack a unit, building or position",
             "Orders the assistant to attack a target unitId or buildingId, or fire at tile coordinates x,y. Operation completes when the target is destroyed (or when timeout elapses for position fire).",
             "write",
@@ -3017,6 +3065,92 @@ async fn dispatch(
                 .unwrap_or(-1);
             Ok(ToolResult::new(
                 format!("release -> {status} (assistant #{assistant_id})"),
+                op,
+            ))
+        }
+        "action.pickup_payload" => {
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("pickup_payload"));
+            copy_arg(args, &mut body, "unitId", &["unit_id"]);
+            copy_arg(args, &mut body, "buildingId", &["building_id"]);
+            copy_arg(args, &mut body, "x", &[]);
+            copy_arg(args, &mut body, "y", &[]);
+            copy_arg(args, &mut body, "timeoutTicks", &["timeout_ticks"]);
+            let has_unit = body.get("unitId").is_some();
+            let has_building = body.get("buildingId").is_some()
+                || (body.get("x").is_some() && body.get("y").is_some());
+            if !has_unit && !has_building {
+                return Err(ToolError::input(
+                    "provide unitId, buildingId or both x and y",
+                ));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            let target = op
+                .pointer("/data/target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("payload");
+            Ok(ToolResult::new(
+                format!("pickup_payload ({target}) queued as {op_id} (status {status})"),
+                op,
+            ))
+        }
+        "action.deconstruct_area" => {
+            let x = req_i64(args, "x")?;
+            let y = req_i64(args, "y")?;
+            let w = req_i64(args, "w")?;
+            let h = req_i64(args, "h")?;
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("deconstruct_area"));
+            body.insert("x".into(), json!(x));
+            body.insert("y".into(), json!(y));
+            body.insert("w".into(), json!(w));
+            body.insert("h".into(), json!(h));
+            if let Some(v) =
+                arg_bool(args, "allowPartial").or_else(|| arg_bool(args, "allow_partial"))
+            {
+                body.insert("allowPartial".into(), json!(v));
+            }
+            if let Some(t) =
+                arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks"))
+            {
+                body.insert("timeoutTicks".into(), json!(t));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let count = op
+                .pointer("/data/count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let skipped = op
+                .pointer("/data/skippedCount")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("deconstruct_area ({count} targets, {skipped} skipped) -> {op_id}"),
+                op,
+            ))
+        }
+        "action.drop_payload" => {
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("drop_payload"));
+            copy_arg(args, &mut body, "x", &[]);
+            copy_arg(args, &mut body, "y", &[]);
+            copy_arg(args, &mut body, "rotation", &[]);
+            copy_arg(args, &mut body, "timeoutTicks", &["timeout_ticks"]);
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            let target = op
+                .pointer("/data/target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("payload");
+            Ok(ToolResult::new(
+                format!("drop_payload ({target}) queued as {op_id} (status {status})"),
                 op,
             ))
         }

@@ -743,6 +743,127 @@ def main():
         fail(f"clear_factory_queue non-factory should be 422 not_factory: {st} {badcq}")
     ok(f"entity.get_building factory state + action.set_factory_plan ({first_plan}) + clear_factory_queue")
 
+    # 10g. payload pickup/drop (unit + building)
+    st_now = ok_tool("game.get_state")["data"]
+    asst_now = st_now.get("assistant") or {}
+    if not asst_now.get("canCarryPayload") or float(asst_now.get("payloadCapacity", 0)) <= 0:
+        fail(f"assistant lacks payload capability: {asst_now}")
+    ax0, ay0 = float(asst_now.get("x", cx)), float(asst_now.get("y", cy))
+    payload_drop = None
+    for c in candidates:
+        if not (factory_origin[0] <= c[0] <= factory_origin[0] + 2 and factory_origin[1] <= c[1] <= factory_origin[1] + 2):
+            payload_drop = c
+            break
+    if payload_drop is None:
+        fail("no free tile found for payload drop")
+    # spawn a friendly dagger near the assistant and pick it up
+    st, su = tool("debug.spawn_unit", {"type": "dagger", "team": "sharded", "x": int(round(ax0)) - 2, "y": int(round(ay0)) + 2, "count": 1})
+    if st != 200:
+        fail(f"spawn payload unit failed: {st} {su}")
+    puid = su["data"]["data"]["unitIds"][0]
+    st, pk = tool("action.pickup_payload", {"unitId": puid, "timeoutTicks": 900})
+    if st != 200:
+        fail(f"action.pickup_payload unit failed: {st} {pk}")
+    pkr = poll_op(pk["data"], timeout=12.0)
+    if pkr.get("status") != "done" or pkr.get("data", {}).get("picked") != "unit":
+        fail(f"pickup unit op failed: {pkr}")
+    pda = pkr["data"].get("payloadAfter", {})
+    if pda.get("payloadCount", 0) < 1 or not any(pl.get("kind") == "unit" and pl.get("unitId") == puid for pl in pda.get("payloads", [])):
+        fail(f"payloadAfter missing picked unit: {pkr['data']}")
+    st, gone_u = tool("entity.get_unit", {"id": puid}, expect_ok=False)
+    if st == 200:
+        fail(f"picked-up unit should leave world: {gone_u}")
+    st, dp = tool("action.drop_payload", {"x": payload_drop[0], "y": payload_drop[1], "timeoutTicks": 900})
+    if st != 200:
+        fail(f"action.drop_payload unit failed: {st} {dp}")
+    dpr = poll_op(dp["data"], timeout=12.0)
+    if dpr.get("status") != "done" or not dpr.get("data", {}).get("dropped") or dpr["data"].get("payloadCount") != 0:
+        fail(f"drop unit op failed: {dpr}")
+    units_after = ok_tool("entity.list_units", {"limit": 200})["data"].get("units", [])
+    dropped_unit = next((u for u in units_after if u.get("type") == "dagger" and u.get("team") == "sharded"
+                         and abs(float(u.get("x", -99)) - (payload_drop[0] + 0.5)) < 2.0
+                         and abs(float(u.get("y", -99)) - (payload_drop[1] + 0.5)) < 2.0), None)
+    if not dropped_unit:
+        fail(f"dropped unit not found near {payload_drop}: {units_after}")
+    # pickup sorter building, test invalid drop, then drop back at original tile
+    sorter_tile = ok_tool("world.get_tile", {"x": sorter_pos[0], "y": sorter_pos[1]})["data"]
+    sbid = sorter_tile["building"]["id"]
+    st, bkp = tool("action.pickup_payload", {"buildingId": sbid, "timeoutTicks": 900})
+    if st != 200:
+        fail(f"pickup building failed: {st} {bkp}")
+    bkpr = poll_op(bkp["data"], timeout=12.0)
+    if bkpr.get("status") != "done" or bkpr.get("data", {}).get("picked") != "building":
+        fail(f"pickup building op failed: {bkpr}")
+    if not any(pl.get("kind") == "building" and pl.get("block") == "sorter" for pl in bkpr["data"].get("payloadAfter", {}).get("payloads", [])):
+        fail(f"building payload missing: {bkpr['data']}")
+    tile_air = ok_tool("world.get_tile", {"x": sorter_pos[0], "y": sorter_pos[1]})["data"]
+    if tile_air.get("block") != "air":
+        fail(f"picked building tile should be air: {tile_air}")
+    st, bad_drop = tool("action.drop_payload", {"x": cx, "y": cy, "timeoutTicks": 300}, expect_ok=False)
+    if st != 422 or bad_drop.get("error", {}).get("code") != "invalid_drop":
+        fail(f"invalid building drop should be 422 invalid_drop: {st} {bad_drop}")
+    st, bad_drop2 = tool("action.drop_payload", {"x": -1, "y": -1, "timeoutTicks": 300}, expect_ok=False)
+    if st != 400 or bad_drop2.get("error", {}).get("code") != "out_of_bounds":
+        fail(f"out-of-bounds drop should be 400 out_of_bounds: {st} {bad_drop2}")
+    st, db = tool("action.drop_payload", {"x": sorter_pos[0], "y": sorter_pos[1], "rotation": 0, "timeoutTicks": 900})
+    if st != 200:
+        fail(f"drop building failed: {st} {db}")
+    dbr = poll_op(db["data"], timeout=12.0)
+    if dbr.get("status") != "done" or not dbr.get("data", {}).get("dropped"):
+        fail(f"drop building op failed: {dbr}")
+    restored = ok_tool("world.get_tile", {"x": sorter_pos[0], "y": sorter_pos[1]})["data"]
+    if restored.get("block") != "sorter" or restored.get("building", {}).get("config") != "lead":
+        area_dbg = ok_tool("world.query_area", {"x": sorter_pos[0] - 5, "y": sorter_pos[1] - 5, "w": 11, "h": 11})["data"]
+        fail(f"dropped building mismatch: {restored} op={dbr} buildings={area_dbg.get('buildings')} assistant={ok_tool('game.get_state')['data'].get('assistant')}")
+    # error paths
+    st, empty_drop = tool("action.drop_payload", {}, expect_ok=False)
+    if st != 422 or empty_drop.get("error", {}).get("code") != "no_payload":
+        fail(f"drop without payload should be 422 no_payload: {st} {empty_drop}")
+    sid_now = (ok_tool("game.get_state")["data"].get("assistant") or {}).get("id")
+    st, self_pick = tool("action.pickup_payload", {"unitId": sid_now}, expect_ok=False)
+    if st != 422 or self_pick.get("error", {}).get("code") != "cannot_pickup_self":
+        fail(f"pickup self should be 422 cannot_pickup_self: {st} {self_pick}")
+    st, ep2 = tool("debug.spawn_unit", {"type": "dagger", "team": "crux", "x": cx - 16, "y": cy + 12, "count": 1})
+    if st != 200:
+        fail(f"spawn enemy for payload test failed: {st} {ep2}")
+    enemy_puid = ep2["data"]["data"]["unitIds"][0]
+    st, enemy_pick = tool("action.pickup_payload", {"unitId": enemy_puid}, expect_ok=False)
+    if st != 422 or enemy_pick.get("error", {}).get("code") != "cannot_pickup":
+        fail(f"pickup enemy unit should be 422 cannot_pickup: {st} {enemy_pick}")
+    st, missing_pick = tool("action.pickup_payload", {"unitId": 999999}, expect_ok=False)
+    if st != 404:
+        fail(f"pickup missing unit should be 404: {st} {missing_pick}")
+    ok("action.pickup_payload/drop_payload (unit + building + invalid/no_payload/self/enemy errors)")
+
+    # 10h. batch deconstruct_area
+    ba = payload_drop
+    ba2 = (payload_drop[0] + 1, payload_drop[1])
+    for bx, by in (ba, ba2):
+        op = ok_tool("action.build", {"block": "conveyor", "x": bx, "y": by, "rotation": 0, "timeoutTicks": 600})["data"]
+        br = poll_op(op, timeout=8.0)
+        if br.get("status") != "done":
+            fail(f"build conveyor for deconstruct_area failed at {(bx,by)}: {br}")
+    st, da = tool("action.deconstruct_area", {"x": ba[0], "y": ba[1], "w": 2, "h": 1, "allowPartial": False, "timeoutTicks": 900})
+    if st != 200:
+        fail(f"action.deconstruct_area failed: {st} {da}")
+    dar = poll_op(da["data"], timeout=12.0)
+    if dar.get("status") != "done" or not dar.get("data", {}).get("deconstructed") or dar["data"].get("count") != 2:
+        fail(f"deconstruct_area op failed: {dar}")
+    for bx, by in (ba, ba2):
+        tl = ok_tool("world.get_tile", {"x": bx, "y": by})["data"]
+        if tl.get("block") != "air":
+            fail(f"deconstruct_area target {(bx,by)} not cleared: {tl}")
+    st, empty_da = tool("action.deconstruct_area", {"x": ba[0], "y": ba[1], "w": 3, "h": 3})
+    if st != 200 or empty_da["data"]["data"].get("count") != 0:
+        fail(f"deconstruct_area empty area should succeed with count 0: {st} {empty_da}")
+    st, big_da = tool("action.deconstruct_area", {"x": ba[0], "y": ba[1], "w": 65, "h": 1}, expect_ok=False)
+    if st != 422 or big_da.get("error", {}).get("code") != "area_too_large":
+        fail(f"deconstruct_area large area should be 422 area_too_large: {st} {big_da}")
+    st, oob_da = tool("action.deconstruct_area", {"x": -1, "y": 0, "w": 2, "h": 2}, expect_ok=False)
+    if st != 400 or oob_da.get("error", {}).get("code") != "out_of_bounds":
+        fail(f"deconstruct_area out of bounds should be 400: {st} {oob_da}")
+    ok("action.deconstruct_area (batch queue/complete + empty + bounds errors)")
+
     # 11. view.render_map png/svg/ascii
     st, res = tool("view.render_map", {"x": cx - 8, "y": cy - 6, "w": 24, "h": 16, "format": "png"})
     if st != 200:

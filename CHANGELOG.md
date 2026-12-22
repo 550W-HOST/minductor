@@ -5,6 +5,8 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 ## [Unreleased]
 
 ### Added
+- **Payload actions**: assistant unit type now uses `PayloadUnit` constructor with `payloadCapacity=1024`, `pickupUnits=true`, `allowedInPayloads=true` (fixes lazy agent type creation after content load). New `action.pickup_payload` (unit or building with native `Payloadc.pickup`, capacity/team/AI/allowedInPayloads/canPickup validation, `cannot_pickup_self`, `cannot_pickup`, `no_payload_capability`) and `action.drop_payload` (bounds, `Build.validPlace`/rotation/no-overlap or `Unit.canPass`, precise native `dropLastPayload` positioning using `World.toTile` rounding, `invalid_drop`, `out_of_bounds`, `no_payload`); payloadBefore/payloadAfter payload state exposed in `game.get_state` assistant and payload actions; timeout/cancel supported; e2e covers unit+building pickup/drop roundtrip and error paths.
+- **Batch action**: `action.deconstruct_area {x,y,w,h,allowPartial?,timeoutTicks?}` queues up to 64 building targets within 64x64/4096-tile area with per-target validation/results/skipped list, `invalid_target`, `area_too_large`, `out_of_bounds`, empty-area done, timeout/plan cleanup; daemon tool + e2e. Tools 63→64 (payload 62-63, batch 64).
 - **Multi-bridge hot reload**: `BridgeRegistry` periodically scans explicit `MINDUCTOR_BRIDGES` files and `MINDUCTOR_BRIDGES_DIR` `*.json` (`MINDUCTOR_BRIDGE_REFRESH_MS`, default 1000ms); adds new sessions/hubs, removes missing ones (abort upstream + `EventHub::mark_removed` ends SSE), restarts upstream on discovery mtime changes with session-aware hub reset; `POST /v1/sessions/refresh` (master token only) and CLI `sessions --refresh`; `/v1/sessions` reports per-token filtered sessions. Unit tests + e2e mock add/remove/refresh.
 - **Scoped token enhancements**: per-token `rateLimit` (`<requests>/<seconds>`) checked before global limiter (429 + Retry-After); optional `sessions` allow-list (sessionId/discovery stem/`*`) enforced on `/v1/sessions`, `/v1/tools/call`, `/v1/events`, `/v1/stream` (403 `session_not_allowed` before quota consumption); clearer profile/include/exclude denial messages; master token remains full-access and required for session refresh unless scoped.
 - **action.clear_factory_queue**: clears UnitFactory currentPlan (`-1`) or UnitAssembler payload queue/progress, returns before/after + factory state, rejects Reconstructor (`not_supported`) and non-factories (`not_factory`), requires same team + interaction range; daemon tool + e2e. Tools 60→61.
@@ -35,7 +37,7 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
   - Integration suite expanded to 27 checks (adding multi-bridge mock routing, security daemon read-only/rate-limit/scoped tokens, config schema, CLI sessions).
 
 ### Notes
-- 61 daemon tools total.
+- 64 daemon tools total.
 - Desktop framebuffer still not exercised on a DISPLAY/GL machine in this environment (no `Xvfb`/`xvfb-run` and only the headless server jar are available); headless `view.get_frame` returns 501 as tested.
 - Desktop framebuffer capture is compile-verified and unit-tested on the daemon parsing side, but not exercised on a machine with DISPLAY/GL in this batch.
 - MCP server-initiated resource subscriptions are supported on Streamable HTTP only; stdio keeps request/response + resources/read and rejects `resources/subscribe` with -32601.

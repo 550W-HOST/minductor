@@ -86,7 +86,7 @@ const HOT_TOOLS: &[&str] = &[
 
 const GUIDE: &str = r#"# Minductor usage guide
 
-Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (61 in the current build).
+Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (64 in the current build).
 
 ## How to call tools
 
@@ -114,6 +114,7 @@ The canonical tool name is `<category>.<action>` (for example `world.query_area`
 - Economy: `action.withdraw` / `action.deposit` transfer items between a building (default team core) and the assistant; `action.configure` sets sorter/switch configs.
 - Schematics: `schematic.rotate` rotates a base64 schematic by 0..3 quarter turns (returns new base64 + info/tiles); `schematic.diff` compares two schematics tile-by-tile (added/missing/changed block/rotation/config + dimension changes).
 - Repair/research/factories: `action.repair` heals a damaged friendly building via the assistant's native healing; `action.research` checks tech prerequisites/costs (waived in sandbox/infinite resources) and unlocks content; `action.set_factory_plan` selects a UnitFactory/UnitAssembler plan; `action.clear_factory_queue` clears the active factory plan/queue; `entity.get_building` includes enriched power/status/factory queue fields; `entity.get_config_schema` returns accepted config types/options/currentConfig for configurable buildings or blocks.
+- Payload/batch: the assistant uses Mindustry's `PayloadUnit` (payload capacity 1024, pickupUnits=true). `action.pickup_payload` picks up a same-team allowed AI unit or pickupable building with native Payloadc mechanics; `action.drop_payload` validates tile/bounds/placement (or unit passability) and drops with native dropLastPayload; both return payloadBefore/payloadAfter and errors `no_payload_capability`, `no_payload`, `cannot_pickup`, `cannot_pickup_self`, `invalid_drop`, `out_of_bounds`. `action.deconstruct_area` queues up to 64 building targets in a ≤64x64/4096-tile area with optional `allowPartial` and per-target results.
 - Military: `military.attack` targets a unit/building/position; `military.follow` follows a unit; `military.command_units` commands team units (move/stop/repair/rebuild/mine/assist); `military.set_stance` sets stance.
 - Debug tools (`debug.give`, `debug.spawn_unit`, `debug.damage_building`, `debug.set_health`, instant schematic placement) are disabled by default and require the headless server to have `MINDUCTOR_ENABLE_DEBUG=1`; otherwise they return 403 `debug_disabled`.
 - `game.set_rules` (admin/debug profile + `MINDUCTOR_ENABLE_DEBUG=1`) updates whitelisted rules (infiniteResources, waveTimer, waves, waveSending, airUseSpawns, wavesSpawnAtCores, attackMode, randomWaveAI, unitCapVariable, hideSpawns, disableUnitCap, possessionAllowed, unitCap, winWave, waveSpacing, initialWaveSpacing, buildCostMultiplier, unitBuildSpeedMultiplier, unitMineSpeedMultiplier) with type/range validation and returns the updated rules snapshot.
