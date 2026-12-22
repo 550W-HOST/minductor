@@ -101,3 +101,30 @@ just clean-dev   # 清理 .minductor/
 - 构建下载的临时文件放在目标目录旁边（如 `$MINDUCTOR_HOME/tmp/`），不使用 `/tmp`。
 - 任务交接与协作使用 Zeron 项目 `minductor` 中的项目会话（通过 `send_message` 发送交接说明），避免在 `/tmp` 留存交接文件。
 - 修改完成后至少执行：`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`，涉及 mod/工具/流式/TUI 时再执行 `scripts/integration.sh`（包含 30 项端到端检查：写动作、repair + repair_area（批量真实回血）/research/factory/clear queue、possess/release、payload pickup/drop（单位与建筑）、deconstruct_area、logic links、mlog、memory、schematic rotate/diff、game.set_rules、config schema、debug、事件 hub 多订阅/心跳/过滤、多 bridge 会话路由与热加载增删/刷新（真实 server + mock bridge）、MCP stdio + Streamable HTTP + 资源订阅推送、只读/限流/scoped token（profile/sessions/per-token rate）安全 daemon、TUI PTY 冒烟。集成测试同时使用隔离端口 47630/6568（主 server）、47631（主 daemon）、47640（MCP HTTP）、47641（安全 daemon）、47650（mock bridge））。GitHub Actions（`.github/workflows/ci.yml`）执行同样的 fmt/clippy/test + 隔离 integration；CI 可用 `JAVA_HOME`（setup-java Temurin 17）配合 `MINDUCTOR_TOOLCHAIN_HOME` 下的 server jar，脚本兼容本地 `tools/jdk-17` 布局。
+
+## 环境变量完整参考
+
+| 变量 | 作用 |
+| --- | --- |
+| `MINDUCTOR_HOME` | 安装/运行时根目录（默认 `~/.local/share/minductor`） |
+| `MINDUCTOR_DISCOVERY` | mod bridge discovery 文件路径（默认 `$XDG_RUNTIME_DIR/minductor/bridge.json`，否则 `$XDG_STATE_HOME/minductor/bridge.json` / `~/.local/state/minductor/bridge.json`；开发脚本默认 `.minductor/run/bridge.json`） |
+| `MINDUCTOR_DAEMON_DISCOVERY` | daemon discovery 文件路径（默认同目录 `daemon.json`） |
+| `MINDUCTOR_DAEMON_BIND` / `MINDUCTOR_DAEMON_PORT` | daemon 监听地址/端口（默认 `127.0.0.1:47610`） |
+| `MINDUCTOR_DAEMON_TOKEN` | 覆盖 daemon bearer token（默认随机 32 字节 hex） |
+| `MINDUCTOR_DAEMON_BIN` | `ensure_daemon` 启动时使用的 `minductord` 路径 |
+| `MINDUCTOR_DAEMON_LOG` | daemon 日志（默认 runtime 目录 `daemon.log`；开发脚本默认 `.minductor/logs/daemon.log`） |
+| `MINDUCTOR_DAEMON_READ_ONLY` | 设为 `1` 启动只读 daemon：所有 risk 为 `write`/`admin` 的工具调用返回 403 `read_only`（也可用 `minductord --read-only` / `minductor daemon --read-only` / `minductor up --read-only`） |
+| `MINDUCTOR_DAEMON_RATE_LIMIT` | 工具调用限流 `<requests>/<seconds>`（如 `10/1`）；超限返回 429 + `retryable:true` + `Retry-After`，健康检查/事件/流/会话接口不受限（也可用 `--rate-limit`） |
+| `MINDUCTOR_DAEMON_TOKENS` / `MINDUCTOR_DAEMON_TOKENS_FILE` | 可选 scoped token 配置（JSON 数组，每项 `{token, profile?, include?, exclude?, readOnly?, rateLimit?, sessions?}`）；`rateLimit` 为 per-token `<requests>/<seconds>`，`sessions` 限定可访问的 sessionId/discovery stem（`*` 通配）；discovery 里的主 token 保持完整权限（含 `POST /v1/sessions/refresh`），向后兼容 |
+| `MINDUCTOR_BRIDGES` / `MINDUCTOR_BRIDGES_DIR` | 多 bridge discovery 路径列表（逗号分隔）或扫描 `*.json` 的目录；默认仍是单个 `MINDUCTOR_DISCOVERY`（向后兼容）；支持热加载：周期扫描路径文件增删/mtime 变化自动增删/重连会话，新增 `POST /v1/sessions/refresh` 与 `minductor sessions --refresh` 手动刷新 |
+| `MINDUCTOR_BRIDGE_REFRESH_MS` | 多 bridge 热扫描周期（默认 1000ms，clamp 200..60000） |
+| `MINDUCTOR_DEV_DIR` | 开发期状态目录（默认 `./.minductor`） |
+| `MINDUCTOR_JAVA_HOME` / `MINDUCTOR_SERVER_JAR` / `MINDUCTOR_MOD_JAR` | 构建/启动脚本使用的工具链路径 |
+| `MINDUCTOR_MCP_BIN` | npm 启动器跳过平台原生包，直接执行指定的 `minductor-mcp` 二进制 |
+| `MINDUCTOR_MAP` / `MINDUCTOR_MODE` / `MINDUCTOR_PORT` / `MINDUCTOR_BIND` | `start-server.sh` 的服务器参数 |
+| `MINDUCTOR_MOUNT_GAME_PORT` | 设为 `1` 时启用实验性单端口复用：HTTP bridge 挂载到游戏端口（忽略 `MINDUCTOR_PORT`，仍使用 `MINDUCTOR_BIND` 作为 discovery host 提示）；默认关闭 |
+| `MINDUCTOR_GAME_PORT` | 可选 Mindustry 游戏端口（用于多实例/集成测试，如 6568） |
+| `MINDUCTOR_ENABLE_DEBUG` | 设为 `1` 启用 mod 侧 `debug.give`/`debug.spawn_unit`/`debug.damage_building`/`debug.set_health`/`game.set_rules` 与 `schematic.place instant`（默认关闭） |
+| `MINDUCTOR_MCP_TOKEN` | MCP Streamable HTTP 的 Bearer token（也可用 `--token`；未设置时仅允许 loopback） |
+| `MINDUCTOR_INSTALL_DIR` | `scripts/install.sh` 的二进制安装目录（默认 `~/.local/bin`） |
+| `MINDUCTOR_TOOLCHAIN_HOME` / `MINDUCTOR_INTEGRATION_DIR` | `scripts/integration.sh` 的工具链根目录 / 隔离运行目录（默认 `.minductor/integration`） |
