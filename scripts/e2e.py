@@ -629,6 +629,45 @@ def main():
     tile = ok_tool("world.get_tile", {"x": sorter_pos[0], "y": sorter_pos[1]})["data"]
     if float(tile["building"]["health"]) < repair_max - 0.01:
         fail(f"repaired building health mismatch: {tile['building']}")
+    # repair_area: damage sorter + logic processor, keep memory cell healthy as skipped full_health
+    tool("debug.set_health", {"buildingId": repair_bid, "health": 10})
+    proc_tile = ok_tool("world.get_tile", {"x": proc_pos[0], "y": proc_pos[1]})["data"]
+    proc_bid = proc_tile["building"]["id"]
+    proc_max = float(proc_tile["building"]["maxHealth"])
+    st, pset = tool("debug.set_health", {"buildingId": proc_bid, "health": 40})
+    if st != 200:
+        fail(f"debug.set_health processor failed: {st} {pset}")
+    st, ra = tool("action.repair_area", {"x": 109, "y": 73, "w": 5, "h": 1, "allowPartial": False, "timeoutTicks": 2400})
+    if st != 200:
+        fail(f"action.repair_area failed: {st} {ra}")
+    rar = poll_op(ra["data"], timeout=18.0)
+    if rar.get("status") != "done" or not rar.get("data", {}).get("repaired") or rar["data"].get("repairedCount") != 2:
+        fail(f"repair_area op failed: {rar}")
+    ra_targets = rar["data"].get("targets", [])
+    if len(ra_targets) != 2 or any(t.get("status") != "done" for t in ra_targets):
+        fail(f"repair_area targets wrong: {ra_targets}")
+    if any(float(t.get("healthAfter", 0)) < float(t.get("healthMax", 0)) - 0.01 for t in ra_targets):
+        fail(f"repair_area targets not full: {ra_targets}")
+    if not any(sk.get("reason") == "full_health" for sk in rar["data"].get("skipped", [])):
+        fail(f"repair_area missing full_health skipped: {rar['data'].get('skipped')}")
+    st_tile = ok_tool("world.get_tile", {"x": sorter_pos[0], "y": sorter_pos[1]})["data"]
+    pr_tile = ok_tool("world.get_tile", {"x": proc_pos[0], "y": proc_pos[1]})["data"]
+    if float(st_tile["building"]["health"]) < repair_max - 0.01:
+        fail(f"repair_area sorter health not full: {st_tile['building']}")
+    if float(pr_tile["building"]["health"]) < proc_max - 0.01:
+        fail(f"repair_area processor health not full: {pr_tile['building']}")
+    st, ra_empty = tool("action.repair_area", {"x": 109, "y": 73, "w": 5, "h": 1})
+    if st != 200 or ra_empty["data"]["status"] != "done":
+        fail(f"repair_area no-damage area failed: {st} {ra_empty}")
+    if ra_empty["data"]["data"].get("count") != 0 or ra_empty["data"]["data"].get("repairedCount") != 0:
+        fail(f"repair_area no-damage should count 0: {ra_empty}")
+    st, ra_big = tool("action.repair_area", {"x": 109, "y": 73, "w": 65, "h": 1}, expect_ok=False)
+    if st != 422 or ra_big.get("error", {}).get("code") != "area_too_large":
+        fail(f"repair_area large area should be 422 area_too_large: {st} {ra_big}")
+    st, ra_oob = tool("action.repair_area", {"x": -1, "y": 0, "w": 2, "h": 2}, expect_ok=False)
+    if st != 400 or ra_oob.get("error", {}).get("code") != "out_of_bounds":
+        fail(f"repair_area out of bounds should be 400: {st} {ra_oob}")
+    ok("action.repair_area (batch heal to full + skipped full_health + empty/error paths)")
     # enriched building info
     b = ok_tool("entity.get_building", {"id": repair_bid})["data"]
     for key in ("rotation", "dead", "configurable", "potentialEfficiency", "category"):

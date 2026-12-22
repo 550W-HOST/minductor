@@ -811,7 +811,7 @@ public final class GameBridge {
                 "withdraw", "deposit", "command_units", "set_stance", "respawn",
                 "schematic_place", "repair", "research", "set_factory_plan",
                 "clear_factory_queue", "possess", "release", "pickup_payload", "drop_payload",
-                "deconstruct_area"}) {
+                "deconstruct_area", "repair_area"}) {
             actions.add(kind);
         }
         if (debugEnabled()) {
@@ -2303,6 +2303,8 @@ public final class GameBridge {
         volatile Building repairBuilding;
         volatile float repairStartHealth;
         volatile boolean repairArrived;
+        // area repair
+        volatile int repairAreaIndex = -1;
         // payload pickup/drop
         volatile String payloadKind;
         volatile Unit payloadUnitTarget;
@@ -2444,6 +2446,8 @@ public final class GameBridge {
                 return createDropPayload(request);
             case "deconstruct_area":
                 return createDeconstructArea(request);
+            case "repair_area":
+                return createRepairArea(request);
             case "possess":
                 return createPossess(request);
             case "release":
@@ -2546,7 +2550,7 @@ public final class GameBridge {
         if (tolerance <= 0f) tolerance = 0.75f;
         int timeoutTicks = request.has("timeoutTicks")
                 ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 600))) : 600;
-        cancelOps(new String[]{"move_to", "attack", "follow", "repair", "pickup_payload", "drop_payload"}, "superseded", "Superseded by a newer move_to");
+        cancelOps(new String[]{"move_to", "attack", "follow", "repair", "repair_area", "pickup_payload", "drop_payload"}, "superseded", "Superseded by a newer move_to");
         controller.setTarget(x * Vars.tilesize, y * Vars.tilesize);
         Op op = newOp("move_to", request);
         op.targetX = x;
@@ -2565,7 +2569,7 @@ public final class GameBridge {
             assistant.mineTile(null);
             assistant.mineTimer(0f);
         }
-        cancelOps(new String[]{"move_to", "follow", "attack", "mine", "repair", "pickup_payload", "drop_payload"}, "stopped", "Cancelled by stop");
+        cancelOps(new String[]{"move_to", "follow", "attack", "mine", "repair", "repair_area", "pickup_payload", "drop_payload"}, "stopped", "Cancelled by stop");
         return finishImmediate("stop", "stopped", Jval.newObject());
     }
 
@@ -2695,7 +2699,7 @@ public final class GameBridge {
     private Jval createAttack(Jval request) throws ApiException {
         requireGame();
         requireAssistant();
-        cancelOps(new String[]{"move_to", "attack", "follow", "repair", "pickup_payload", "drop_payload"}, "superseded", "Superseded by a new attack");
+        cancelOps(new String[]{"move_to", "attack", "follow", "repair", "repair_area", "pickup_payload", "drop_payload"}, "superseded", "Superseded by a new attack");
         Op op = newOp("attack", request);
         int timeoutTicks = request.has("timeoutTicks")
                 ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 1200))) : 1200;
@@ -2751,7 +2755,7 @@ public final class GameBridge {
         if (target == assistant) throw new ApiException(422, "bad_target", "Cannot follow the assistant itself");
         float distance = request.has("distance") ? request.getFloat("distance", 3f) : 3f;
         distance = Math.max(0.5f, Math.min(40f, distance));
-        cancelOps(new String[]{"move_to", "attack", "follow", "repair", "pickup_payload", "drop_payload"}, "superseded", "Superseded by a new follow");
+        cancelOps(new String[]{"move_to", "attack", "follow", "repair", "repair_area", "pickup_payload", "drop_payload"}, "superseded", "Superseded by a new follow");
         controller.follow(target, distance * Vars.tilesize);
         Op op = newOp("follow", request);
         op.targetUnit = target;
@@ -3265,7 +3269,7 @@ public final class GameBridge {
                     .put("alreadyFull", true);
             return finishDone("repair", request, data);
         }
-        cancelOps(new String[]{"repair", "move_to", "attack", "follow", "pickup_payload", "drop_payload"}, "superseded",
+        cancelOps(new String[]{"repair", "repair_area", "move_to", "attack", "follow", "pickup_payload", "drop_payload"}, "superseded",
                 "Superseded by a new repair");
         if (controller != null) controller.stop();
         controller.setTarget(target.x(), target.y());
@@ -4340,6 +4344,239 @@ public final class GameBridge {
         }
     }
 
+    private Jval repairAreaResult(Op op, boolean repaired) {
+        int done = 0;
+        if (op.targets != null) {
+            for (Jval t : op.targets.asArray()) {
+                if ("done".equals(t.getString("status", ""))) done++;
+            }
+        }
+        Jval skipped = op.data == null ? Jval.newArray() : op.data.get("skipped");
+        if (skipped == null || skipped.isNull()) skipped = Jval.newArray();
+        boolean truncated = op.data != null && op.data.get("truncated") != null
+                && !op.data.get("truncated").isNull() && op.data.get("truncated").asBool();
+        return Jval.newObject()
+                .put("repaired", repaired)
+                .put("count", op.targets == null ? 0 : op.targets.asArray().size)
+                .put("repairedCount", done)
+                .put("targets", op.targets == null ? Jval.newArray() : op.targets)
+                .put("skipped", skipped)
+                .put("skippedCount", skipped.asArray().size)
+                .put("truncated", truncated);
+    }
+
+    private Jval createRepairArea(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        if (!assistant.canBuild()) {
+            throw new ApiException(422, "cannot_build", "Assistant unit cannot build/repair");
+        }
+        int x = integer(request, "x");
+        int y = integer(request, "y");
+        int w = integer(request, "w");
+        int h = integer(request, "h");
+        if (w <= 0 || h <= 0) throw new ApiException(400, "bad_request", "w and h must be positive");
+        if (w > 64 || h > 64 || w * h > 4096) {
+            throw new ApiException(422, "area_too_large", "Area must be at most 64x64 and 4096 tiles");
+        }
+        if (x < 0 || y < 0 || x + w > Vars.world.width() || y + h > Vars.world.height()) {
+            throw new ApiException(400, "out_of_bounds", "Area is outside the map bounds");
+        }
+        boolean allowPartial = request.has("allowPartial") && !request.get("allowPartial").isNull()
+                && request.get("allowPartial").asBool();
+        Jval targets = Jval.newArray();
+        Jval skipped = Jval.newArray();
+        boolean truncated = false;
+        for (int ty = y; ty < y + h; ty++) {
+            for (int tx = x; tx < x + w; tx++) {
+                Tile tile = Vars.world.tile(tx, ty);
+                if (tile == null || tile.build == null || tile.block() == Blocks.air) continue;
+                Building building = tile.build;
+                if (building.tileX() != tx || building.tileY() != ty) continue;
+                String blockName = building.block == null ? "" : building.block.name;
+                if (building.team != assistant.team) {
+                    skipped.add(Jval.newObject().put("x", tx).put("y", ty).put("block", blockName)
+                            .put("reason", "wrong_team"));
+                    continue;
+                }
+                if (building.block == null || building.dead || !building.isValid() || building.health <= 0f) {
+                    skipped.add(Jval.newObject().put("x", tx).put("y", ty).put("block", blockName)
+                            .put("reason", "invalid_building"));
+                    continue;
+                }
+                if (building.health >= building.maxHealth - 0.001f) {
+                    skipped.add(Jval.newObject().put("x", tx).put("y", ty).put("block", blockName)
+                            .put("reason", "full_health").put("health", round2(building.health))
+                            .put("maxHealth", round2(building.maxHealth)));
+                    continue;
+                }
+                if (targets.asArray().size >= 64) {
+                    truncated = true;
+                    continue;
+                }
+                targets.add(Jval.newObject()
+                        .put("buildingId", building.id)
+                        .put("x", tx)
+                        .put("y", ty)
+                        .put("block", blockName)
+                        .put("healthBefore", round2(building.health))
+                        .put("healthMax", round2(building.maxHealth))
+                        .put("healthAfter", round2(building.health))
+                        .put("status", "pending"));
+            }
+        }
+        Jval blocking = null;
+        for (Jval item : skipped.asArray()) {
+            if (!"full_health".equals(item.getString("reason", ""))) {
+                blocking = item;
+                break;
+            }
+        }
+        if (!allowPartial && blocking != null) {
+            throw new ApiException(422, "invalid_target",
+                    "Cannot repair " + blocking.getString("block", "building") + " at "
+                            + blocking.getInt("x", 0) + "," + blocking.getInt("y", 0)
+                            + " (" + blocking.getString("reason", "invalid") + "); use allowPartial=true to skip");
+        }
+        Jval data = Jval.newObject()
+                .put("targets", targets)
+                .put("count", targets.asArray().size)
+                .put("skipped", skipped)
+                .put("skippedCount", skipped.asArray().size)
+                .put("allowPartial", allowPartial)
+                .put("truncated", truncated);
+        if (targets.asArray().size == 0) {
+            data.put("repaired", true).put("repairedCount", 0);
+            return finishDone("repair_area", request, data);
+        }
+        Op op = newOp("repair_area", request);
+        op.targets = targets;
+        op.repairAreaIndex = -1;
+        op.repairBuilding = null;
+        op.repairArrived = false;
+        int timeoutTicks = request.has("timeoutTicks")
+                ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 2400))) : 2400;
+        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
+        op.data = data.put("repaired", false).put("repairedCount", 0);
+        return op.toJson();
+    }
+
+    private void updateRepairArea(Op op, long tick) {
+        if (assistant == null || assistant.dead || !assistant.isValid()) {
+            finishOp(op, "failed", "assistant_lost", "Assistant is no longer available",
+                    repairAreaResult(op, false));
+            return;
+        }
+        if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+            if (controller != null) controller.stop();
+            finishOp(op, "failed", "timeout", "Area repair did not finish in time",
+                    repairAreaResult(op, false));
+            return;
+        }
+        if (op.targets == null) {
+            finishOp(op, "failed", "internal_error", "Area repair op has no targets", op.data);
+            return;
+        }
+        int total = op.targets.asArray().size;
+        for (int guard = 0; guard < total + 2; guard++) {
+            if (op.repairBuilding == null) {
+                int next = -1;
+                for (int i = 0; i < total; i++) {
+                    Jval t = op.targets.asArray().get(i);
+                    if ("pending".equals(t.getString("status", ""))) {
+                        next = i;
+                        break;
+                    }
+                }
+                if (next < 0) {
+                    if (controller != null) controller.stop();
+                    Jval result = repairAreaResult(op, true);
+                    int repairedCount = result.getInt("repairedCount", 0);
+                    addEvent("repair.area.finished", Jval.newObject()
+                            .put("count", total).put("repairedCount", repairedCount));
+                    finishOp(op, "done", null, null, result);
+                    return;
+                }
+                op.repairAreaIndex = next;
+                Jval t = op.targets.asArray().get(next);
+                int bid = t.getInt("buildingId", -1);
+                Building target = findBuildingById(bid);
+                if (target == null || target.dead || !target.isValid() || target.team != assistant.team
+                        || target.health <= 0f) {
+                    t.put("status", "failed").put("error", "target_gone");
+                    op.repairBuilding = null;
+                    continue;
+                }
+                if (target.health >= target.maxHealth - 0.001f) {
+                    t.put("status", "done").put("healthAfter", round2(target.health));
+                    op.repairBuilding = null;
+                    continue;
+                }
+                op.repairBuilding = target;
+                op.repairStartHealth = target.health;
+                op.repairArrived = false;
+                t.put("healthMax", round2(target.maxHealth));
+                if (controller != null) controller.setTarget(target.x(), target.y());
+                continue;
+            }
+            Building target = op.repairBuilding;
+            Jval current = op.targets.asArray().get(
+                    Math.max(0, Math.min(op.repairAreaIndex, total - 1)));
+            if (target == null || target.dead || !target.isValid() || target.team != assistant.team
+                    || target.health <= 0f) {
+                current.put("status", "failed").put("error", "target_gone");
+                op.repairBuilding = null;
+                op.repairArrived = false;
+                continue;
+            }
+            if (target.health >= target.maxHealth - 0.001f) {
+                if (controller != null) controller.stop();
+                current.put("status", "done").put("healthAfter", round2(target.health));
+                op.repairBuilding = null;
+                op.repairArrived = false;
+                continue;
+            }
+            float distance = (float) Math.hypot(target.x() - assistant.x, target.y() - assistant.y);
+            float range = Math.max(Vars.tilesize * 2f, assistant.type.buildRange * 0.85f);
+            if (!op.repairArrived) {
+                if (distance <= range) {
+                    if (controller != null) controller.stop();
+                    op.repairArrived = true;
+                } else {
+                    if (controller != null) controller.setTarget(target.x(), target.y());
+                    return;
+                }
+            }
+            if (distance <= range + Vars.tilesize) {
+                float rate = 120f * Math.max(0.1f, assistant.type.buildSpeed)
+                        * Math.max(0.1f, assistant.buildSpeedMultiplier)
+                        * Vars.state.rules.buildSpeed(assistant.team);
+                target.heal(rate * Time.delta);
+                current.put("healthAfter", round2(target.health));
+                double missing = 0;
+                double healed = 0;
+                for (Jval item : op.targets.asArray()) {
+                    float hb = item.getFloat("healthBefore", 0f);
+                    float hm = item.getFloat("healthMax", 0f);
+                    float ha = item.getFloat("healthAfter", hb);
+                    missing += Math.max(0.0, hm - hb);
+                    healed += Math.max(0.0, ha - hb);
+                }
+                float overall = missing > 0 ? (float) (healed / missing) : 1f;
+                emitProgress(op, Math.max(0f, Math.min(0.99f, overall)));
+                if (target.health >= target.maxHealth - 0.001f) {
+                    if (controller != null) controller.stop();
+                    current.put("status", "done").put("healthAfter", round2(target.health));
+                    op.repairBuilding = null;
+                    op.repairArrived = false;
+                    continue;
+                }
+            }
+            return;
+        }
+        // If the guard loop somehow ends with no active target, finish next tick.
+    }
+
     private Jval createBuild(Jval request) throws ApiException {
         requireGame();
         requireAssistant();
@@ -4510,6 +4747,9 @@ public final class GameBridge {
                         break;
                     case "repair":
                         updateRepair(op, tick);
+                        break;
+                    case "repair_area":
+                        updateRepairArea(op, tick);
                         break;
                     case "pickup_payload":
                         updatePickupPayload(op, tick);
@@ -4751,6 +4991,7 @@ public final class GameBridge {
                 if (controller != null) controller.stop();
                 break;
             case "repair":
+            case "repair_area":
                 if (controller != null) controller.stop();
                 break;
             case "pickup_payload":

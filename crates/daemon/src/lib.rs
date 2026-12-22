@@ -1122,6 +1122,23 @@ fn build_registry() -> Vec<ToolSpec> {
             vec![json!({"buildingId": 210}), json!({"x": 112, "y": 73, "timeoutTicks": 600})],
         ),
         spec(
+            "action.repair_area", "action", "Repair damaged friendly buildings in an area",
+            "Collects damaged same-team building origins inside {x,y,w,h} (max 64x64/4096 tiles, up to 64 targets), validates them, and sequentially moves/heals each to full health with native healing. allowPartial=true skips wrong-team/invalid targets; healthy buildings are reported in skipped with reason full_health. Returns per-target healthBefore/healthMax/healthAfter/status and skipped list.",
+            "write",
+            schema_object(
+                json!({
+                    "x": prop("integer", "Area left tile x"),
+                    "y": prop("integer", "Area top tile y"),
+                    "w": prop("integer", "Area width in tiles (<=64)"),
+                    "h": prop("integer", "Area height in tiles (<=64)"),
+                    "allowPartial": {"type": "boolean", "default": false},
+                    "timeoutTicks": {"type": "integer", "default": 2400}
+                }),
+                vec!["x", "y", "w", "h"],
+            ),
+            vec![json!({"x": 108, "y": 70, "w": 8, "h": 8})],
+        ),
+        spec(
             "action.research", "action", "Research/unlock a tech tree content",
             "Validates tech-tree parent prerequisite and research cost, unlocks content and records research. In sandbox/infinite-resource rules the cost is waived; returns explicit costWaived/deducted fields.",
             "write",
@@ -2955,6 +2972,43 @@ async fn dispatch(
             let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
             Ok(ToolResult::new(
                 format!("repair queued as {op_id} (status {status})"),
+                op,
+            ))
+        }
+        "action.repair_area" => {
+            let x = req_i64(args, "x")?;
+            let y = req_i64(args, "y")?;
+            let w = req_i64(args, "w")?;
+            let h = req_i64(args, "h")?;
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("repair_area"));
+            body.insert("x".into(), json!(x));
+            body.insert("y".into(), json!(y));
+            body.insert("w".into(), json!(w));
+            body.insert("h".into(), json!(h));
+            if let Some(v) =
+                arg_bool(args, "allowPartial").or_else(|| arg_bool(args, "allow_partial"))
+            {
+                body.insert("allowPartial".into(), json!(v));
+            }
+            if let Some(t) =
+                arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks"))
+            {
+                body.insert("timeoutTicks".into(), json!(t));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let count = op
+                .pointer("/data/count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let skipped = op
+                .pointer("/data/skippedCount")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("repair_area ({count} targets, {skipped} skipped) -> {op_id}"),
                 op,
             ))
         }
