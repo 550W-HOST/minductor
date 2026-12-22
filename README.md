@@ -1,53 +1,53 @@
 # Minductor
 
-**让 AI agent 直接玩 Mindustry。**
+**Let AI agents play Mindustry.**
 
-Minductor 是一个 Mindustry 控制面：在游戏服务器里加载一个小 mod，再通过 MCP（Model Context Protocol）把地图、单位、建筑、工厂、Logic、Schematic 等能力提供给 Claude、Cursor、Codex 等支持 MCP 的 AI 客户端。
+Minductor is a control plane for Mindustry. It runs a small mod inside your Mindustry server and exposes the map, units, buildings, factories, Logic, schematics and more over MCP (Model Context Protocol), so AI clients like Claude, Cursor, or Codex can inspect and operate the game.
 
-你可以直接用自然语言让 agent：
+With Minductor, you can ask your AI agent to:
 
-- 查看地图、核心位置、资源、建筑、单位、规则和科技树
-- 让助手单位移动、采矿、建造、拆除、修复、研究、配置建筑
-- 操作工厂计划（UnitFactory / UnitAssembler）和 Payload（拾取/放下单位或建筑）
-- 指挥友方单位攻击、跟随、改变姿态
-- 读写 mlog 处理器、memory cell/bank，检查链接
-- 导入/导出/旋转/对比 `.msch` Schematic
-- 渲染地图为 PNG / SVG / ASCII，订阅游戏事件
-- 在工作站上用 TUI 实时查看和调试
+- Inspect the map, core position, resources, buildings, units, rules and tech tree
+- Move, mine, build, deconstruct, repair, research and configure buildings with the assistant unit
+- Manage factory plans (UnitFactory / UnitAssembler) and Payloads (pick up / drop units or buildings)
+- Command friendly units to attack, follow or change stance
+- Read and write mlog processors and memory cells/banks, and manage processor links
+- Parse, export, rotate, diff and place `.msch` schematics
+- Render the map as PNG / SVG / ASCII and subscribe to game events
+- Watch and debug everything from a terminal TUI
 
-> 本文档面向**使用者**。架构、协议和开发流程见 [DESIGN.md](DESIGN.md) 与 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+> This README is for **users**. Architecture, protocol details and development workflow live in [DESIGN.md](DESIGN.md) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-## 你需要准备
+## Requirements
 
-- Mindustry **v160.8** 服务器（headless，需要 Java 17；桌面版可加载同一 mod）
-- 一个支持 MCP 的 AI 客户端
-- Node.js **18+**（推荐用 `npx` 安装 MCP 服务；不需要自己编译 Rust）
+- Mindustry **v160.8** server (headless, Java 17; desktop Mindustry can load the same mod)
+- An MCP-capable AI client
+- Node.js **18+** (recommended for running the MCP server through `npx`; no Rust build needed)
 
-如果你要和 Minductor 开发/从源码运行，见文末“从源码运行”。
+To build or run Minductor from source, see “Run from source” at the bottom.
 
-## 第一步：给 Mindustry 服务器安装 mod
+## Step 1: Install the mod on your Mindustry server
 
-先拿到 mod jar（任何平台通用）：
+Get the mod jar (same jar for every platform):
 
 ```bash
 npx -y @550w-host/minductor-mcp --print-mod-jar
 ```
 
-> 当前 npm 包还未正式发布到 registry；在发布前可以先用源码构建（见文末）获取 `minductor-mod.jar` 和二进制。
+> The npm package is not published to the registry yet. Until it is, build from source (see the bottom of this file) to get `minductor-mod.jar` and the binaries.
 
-把输出的 `minductor-mod.jar` 复制到 Mindustry 服务器的 `mods/` 或 `config/mods/` 目录，然后重启服务器。服务器日志出现下面内容即加载成功：
+Copy the printed `minductor-mod.jar` into your Mindustry server's `mods/` or `config/mods/` directory and restart the server. You should see:
 
 ```text
 [minductor] mod ready (v0.1.0), session=...
 ```
 
-默认 mod 会在服务器本机开启控制端口 `127.0.0.1:47600`。如果游戏服务器和 MCP/daemon 跑在同一台机器，不需要改任何端口设置。
+By default the mod opens a loopback control port on `127.0.0.1:47600` inside the server. If the game server and the MCP server/daemon run on the same machine, no extra port configuration is needed.
 
-> 服务器已有 mod 更新时，替换 `mods/minductor-mod.jar` 并重启即可。
+> To update the mod, replace `mods/minductor-mod.jar` and restart the server.
 
-## 第二步：配置 MCP 客户端
+## Step 2: Configure your MCP client
 
-在 MCP 客户端配置里加入（推荐用 `npx`，无需手动安装）：
+Add this to your MCP client configuration (recommended: run via `npx`, no separate install):
 
 ```json
 {
@@ -60,172 +60,172 @@ npx -y @550w-host/minductor-mcp --print-mod-jar
 }
 ```
 
-也可以全局安装：
+Or install it globally:
 
 ```bash
 npm install -g @550w-host/minductor-mcp
 minductor-mcp --profile builder --mode hybrid
 ```
 
-首次启动时，MCP 会自动拉起内置的 `minductord` daemon，并通过 discovery 找到游戏服务器里的 mod。
+On first launch, the MCP server automatically starts its bundled `minductord` daemon and finds the in-game mod through the discovery file.
 
-### 选择 profile
+### Choose a profile
 
-不同 profile 决定 agent 能看到哪些工具，越小越省上下文：
+A profile controls which tools the agent can see. Smaller profiles use less context.
 
-| Profile | 适合场景 |
+| Profile | Best for |
 | --- | --- |
-| `core` | 只查询状态、波次、规则和事件 |
-| `builder`（默认） | 建造、采集、修复、Schematic、地图渲染 |
-| `commander` | 包含军事指挥能力 |
-| `logic` | 专注 mlog 处理器、链接和 memory |
-| `vision` | 只关注地图观察和渲染 |
-| `full` | 除调试工具外全部能力 |
-| `admin` | 全部能力 + 调试/规则修改（需服务端开启 debug） |
+| `core` | Read-only state, waves, rules and events |
+| `builder` (default) | Building, mining, repairing, schematics and map rendering |
+| `commander` | Adds military command tools |
+| `logic` | mlog processors, links and memory |
+| `vision` | Map observation and rendering only |
+| `full` | Everything except debug/admin tools |
+| `admin` | Full toolset plus debug/rule tools (requires debug enabled on the server) |
 
-常用参数：
+Useful options:
 
-- `--mode search|hybrid|direct`：默认 `hybrid`（元工具 + 常用热工具）；`search` 最省上下文；`direct` 直接暴露该 profile 全部工具
-- `--include` / `--exclude`：按分类或工具名过滤，如 `--include action,world` 或 `--exclude debug`
-- `--read-only` / `--rate-limit 10/1`：限制写操作或限制调用频率
-- `--session <id>`：同时连接多个游戏服务器时选择会话
-- `--http --port 8765 --token <secret>`：改用 MCP Streamable HTTP 模式
+- `--mode search|hybrid|direct`: default `hybrid` (meta tools + common hot tools); `search` saves the most context; `direct` exposes every tool in the profile
+- `--include` / `--exclude`: filter by category or tool name, e.g. `--include action,world` or `--exclude debug`
+- `--read-only` / `--rate-limit 10/1`: disable write tools or limit request rate
+- `--session <id>`: choose a session when multiple game servers are connected
+- `--http --port 8765 --token <secret>`: use MCP Streamable HTTP instead of stdio
 
-## 第三步：开始对话
+## Step 3: Start talking to your agent
 
-配置完成后，直接对 AI 说即可，例如：
+Once configured, just ask in natural language, for example:
 
-- “看一下当前地图和核心位置，渲染成 PNG。”
-- “在核心旁边造一个 sorter，并配置成输送 lead。”
-- “检查一下我的 dagger 工厂计划，为什么没有在生产？”
-- “把受损的建筑都修好。”
-- “读取 5 号逻辑处理器的代码，帮我优化并校验。”
-- “指挥所有单位进攻，设置姿态为 hold。”
+- “Show me the current map and core location, and render it as PNG.”
+- “Build a sorter next to the core and configure it to sort lead.”
+- “Check my dagger factory plan and tell me why it isn't producing.”
+- “Repair all damaged buildings.”
+- “Read the mlog code of logic processor #5 and optimize it.”
+- “Command all units to attack, and set their stance to hold.”
 
-Agent 会通过 `api_search` 查找工具，再调用 `api_describe` / `api_invoke` 执行。
+The agent uses `api_search` to find tools, then `api_describe` / `api_invoke` to inspect and call them.
 
-MCP 还提供了几个资源供 AI 直接读取：
+MCP also exposes context resources the agent can read directly:
 
-| 资源 | 内容 |
+| Resource | Contents |
 | --- | --- |
-| `minductor://guide` | 使用指南和推荐工作流 |
-| `minductor://tools` | 当前 profile 允许的工具索引 |
-| `minductor://state` | 实时游戏状态 |
-| `minductor://events` | 最近事件 |
+| `minductor://guide` | Usage guide and recommended workflows |
+| `minductor://tools` | Tool index allowed by the current profile |
+| `minductor://state` | Live game state snapshot |
+| `minductor://events` | Recent game events |
 
-## 远程服务器
+## Remote servers
 
-如果游戏服务器在远端，推荐保持 mod 默认只监听 `127.0.0.1:47600`，用 SSH 隧道访问：
+For a remote game server, keep the mod on its default loopback binding (`127.0.0.1:47600`) and connect through an SSH tunnel:
 
 ```bash
-# 把远端的 discovery 文件复制到本地同路径（或指定 MINDUCTOR_DISCOVERY）
+# Copy the remote discovery file to the same path locally (or set MINDUCTOR_DISCOVERY)
 ssh user@host 'cat ~/.local/state/minductor/bridge.json' \
   > ~/.local/state/minductor/bridge.json
 
-# 建立隧道，把本地 47600 转到远端 47600
+# Forward local port 47600 to the remote control port
 ssh -L 47600:127.0.0.1:47600 user@host
 ```
 
-然后照常配置 MCP 即可。如果服务器进程以别的用户运行，远端 discovery 可能在 `/root/.local/state/minductor/bridge.json` 或 `$XDG_RUNTIME_DIR/minductor/bridge.json`；也可以在启动服务器时显式设置 `MINDUCTOR_DISCOVERY=/path/to/bridge.json`。
+Then configure your MCP client as usual. If the server runs as a different user, the discovery file may be under `/root/.local/state/minductor/bridge.json` or `$XDG_RUNTIME_DIR/minductor/bridge.json`; you can also set `MINDUCTOR_DISCOVERY=/path/to/bridge.json` when starting the server.
 
-### 只有游戏端口可暴露时
+### When only the game port can be exposed
 
-部分托管面板只允许开放一个端口。这时可以在启动 Mindustry 服务器前设置：
+Some hosting panels only expose one port. In that case, start the Mindustry server with:
 
 ```bash
 MINDUCTOR_MOUNT_GAME_PORT=1
 ```
 
-启用后公共游戏端口会同时响应游戏协议和 HTTP 控制请求，discovery 的 `httpPort` 自动变成游戏端口，无需额外端口。该模式为**实验性**：
+The public game port will then serve both the game protocol and the HTTP control bridge, and discovery automatically points `httpPort` at the game port. This mode is **experimental**:
 
-- 每个新 TCP 连接会先等待最多约 200ms 判断是 HTTP 还是游戏协议
-- 游戏连接仍保留真实客户端 IP（原始 socket 直接交给游戏）；UDP 原生不变
-- 依赖对 Mindustry v160.8 内部网络实现的反射，升级游戏版本需要回归
-- 如果服务器能通过 SSH 隧道或额外端口访问，优先使用常规独立端口
+- Each new TCP connection waits up to about 200 ms while Minductor classifies it as HTTP or game traffic
+- Game connections keep their real client IP (the original socket is handed directly to the game server); UDP is unchanged and native
+- It relies on reflection into Mindustry v160.8 internals and may need maintenance after game updates
+- Prefer a dedicated control port or an SSH tunnel when possible
 
-## 常用 CLI 命令
+## CLI quick reference
 
-如果全局安装了 npm 包，或从源码安装了 `minductor` CLI：
+If you installed the npm package globally or built the CLI from source:
 
 ```bash
-minductor status                      # daemon 和 mod 状态
-minductor state                       # 当前游戏状态
-minductor doctor                      # 环境诊断
-minductor api search "build"          # 搜索工具
+minductor status                      # daemon and mod status
+minductor state                       # current game state
+minductor doctor                      # environment diagnostics
+minductor api search "build"          # search tools
 minductor api call world.get_tile --args '{"x":116,"y":73}'
 minductor view render --format png --out map.png
-minductor api watch                   # 监听事件流
-minductor sessions                    # 查看多个已连接服务器
-minductor tui                         # 终端调试控制台
-minductor down                        # 停止 daemon
+minductor api watch                   # watch the event stream
+minductor sessions                    # list connected game servers
+minductor tui                         # terminal debug console
+minductor down                        # stop the daemon
 ```
 
-`minductor tui` 提供实时地图、单位/建筑详情、事件列表和工具调用面板，支持键盘和鼠标：
+`minductor tui` shows a live map, entity details, events and a tool-call panel with keyboard and mouse support:
 
-- 方向键 / WASD 移动光标，`+/-` 缩放
-- `g` 跳到助手，`c` 跳到核心
-- `:` 打开工具搜索/调用面板，`s` 导出地图，`?` 查看帮助，`q` 退出
+- Arrow keys / WASD move the cursor; `+/-` zoom
+- `g` jumps to the assistant, `c` jumps to the core
+- `:` opens the tool search/invoke panel, `s` exports the map, `?` shows help, `q` quits
 
-## 安全与调试
+## Security and debugging
 
-- **默认只监听本机**，不要在不可信网络直接暴露控制端口。
-- **只读模式**：启动 daemon 时加 `--read-only`（或设置 `MINDUCTOR_DAEMON_READ_ONLY=1`），写操作会返回 `read_only`。
-- **限流**：`--rate-limit 10/1` 或 `MINDUCTOR_DAEMON_RATE_LIMIT=10/1`。
-- **Scoped token**：`MINDUCTOR_DAEMON_TOKENS` / `MINDUCTOR_DAEMON_TOKENS_FILE` 可以为不同客户端分配不同 profile、session、只读或限流策略；详细格式见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
-- **调试工具**（`debug.give`、`debug.spawn_unit`、`debug.set_health`、`game.set_rules` 等）：默认关闭；需要服务端设置 `MINDUCTOR_ENABLE_DEBUG=1`，客户端使用 `--profile admin`。请只在测试服务器开启。
+- **Loopback by default.** Do not expose the control port to untrusted networks.
+- **Read-only mode:** start the daemon with `--read-only` (or set `MINDUCTOR_DAEMON_READ_ONLY=1`) to reject write calls with `read_only`.
+- **Rate limiting:** `--rate-limit 10/1` or `MINDUCTOR_DAEMON_RATE_LIMIT=10/1`.
+- **Scoped tokens:** `MINDUCTOR_DAEMON_TOKENS` / `MINDUCTOR_DAEMON_TOKENS_FILE` let you create tokens with their own profile, session allow-list, read-only flag and rate limit. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the JSON format.
+- **Debug tools** (`debug.give`, `debug.spawn_unit`, `debug.set_health`, `game.set_rules`, etc.) are disabled by default. Enable them only on test servers with `MINDUCTOR_ENABLE_DEBUG=1` and use `--profile admin`.
 
-## 主要能力
+## What Minductor can do
 
-| 分类 | 能做什么 |
+| Category | Capabilities |
 | --- | --- |
-| 状态与地图 | 读取游戏状态、tile、区域、单位、建筑、规则、波次、科技树 |
-| 助手动作 | 移动、建造、拆除、采矿、修复、研究、存取物品、配置建筑 |
-| 工厂与 Payload | 设置/清空工厂计划、拾取/放下单位或建筑、批量拆除/修复区域 |
-| 军事 | 攻击、跟随、指挥单位、设置姿态 |
-| Logic | 读取/写入/校验 mlog、管理链接和 memory |
-| Schematic | 解析、导出、旋转、对比、放置 `.msch` |
-| 视图 | 渲染 PNG / SVG / ASCII 地图；桌面版支持抓帧（headless 返回 501） |
-| 事件 | 轮询或流式订阅操作/游戏事件 |
+| State & map | Game state, tiles, areas, units, buildings, rules, waves, tech tree |
+| Assistant actions | Move, build, deconstruct, mine, repair, research, withdraw/deposit, configure buildings |
+| Factories & payloads | Set/clear factory plans, pick up/drop units or buildings, batch area repair/deconstruct |
+| Military | Attack, follow, command units, change stance |
+| Logic | Read/write/validate mlog, processor links, memory cells/banks |
+| Schematics | Parse, export, rotate, diff and place `.msch` files |
+| View | Render PNG / SVG / ASCII maps; desktop frame capture (headless returns 501) |
+| Events | Poll or stream operation and game events |
 
-完整工具列表和参数可以在 AI 客户端里用 `api_search` 查看，或调用 `minductor api search --help`。
+Use `api_search` in your AI client or `minductor api search --help` to explore the full tool list (65 tools).
 
-## 常见问题
+## FAQ
 
-**Agent 提示找不到 mod / daemon 连不上？**
+**The agent says it cannot find the mod / daemon cannot connect**
 
-1. 确认服务器日志有 `[minductor] mod ready`
-2. 确认 MCP/daemon 和游戏服务器在同一台机器；远程服务器检查 SSH 隧道和 discovery 路径
-3. 运行 `minductor doctor` 查看诊断结果（源码安装时可用）
+1. Check the server log for `[minductor] mod ready`
+2. Make sure the MCP server/daemon and the game server are on the same machine; for remote servers check the SSH tunnel and discovery path
+3. Run `minductor doctor` (when built from source) for diagnostics
 
-**`47600` 端口被占用？**
+**Port `47600` is already in use**
 
-启动游戏服务器时设置 `MINDUCTOR_PORT=47601`（mod 会把新端口写入 discovery），daemon/MCP 重新读取 discovery 即可。
+Set `MINDUCTOR_PORT=47601` when starting the game server. The mod writes the new port to the discovery file, and the daemon/MCP server pick it up on reconnect.
 
-**客户端连上了但工具列表为空？**
+**The client is connected but the tool list is empty**
 
-检查 MCP 参数里的 `--profile`、`--include`、`--exclude`，或换用 `--profile builder`。
+Check `--profile`, `--include` and `--exclude` in your MCP configuration, or try `--profile builder`.
 
-**服务器上有多个 Mindustry 实例？**
+**I run multiple Mindustry instances**
 
-每个实例设置不同的 `MINDUCTOR_PORT` 和 discovery 路径（`MINDUCTOR_DISCOVERY`），然后用 `minductor sessions` 或 `--session` 选择。
+Give each instance a different `MINDUCTOR_PORT` and discovery path (`MINDUCTOR_DISCOVERY`), then use `minductor sessions` or `--session` to choose one.
 
-## 从源码运行（开发者）
+## Run from source (developers)
 
-如果你要修改或本地开发：
+To modify or build Minductor locally:
 
 ```bash
-scripts/bootstrap.sh          # 准备 JDK 17、Mindustry server jar 和 mod jar
-source scripts/dev-env.sh     # 使用 .minductor/ 下的 discovery 和日志
-scripts/start-server.sh       # 启动带 mod 的 headless 服务器
+scripts/bootstrap.sh          # Prepare JDK 17, Mindustry server jar and mod jar
+source scripts/dev-env.sh     # Use discovery/log paths under .minductor/
+scripts/start-server.sh       # Start the modded headless server
 cargo build --workspace
 ./target/debug/minductor doctor
 scripts/stop-server.sh
 ```
 
-开发流程、测试、环境变量完整列表、单端口模式实现细节等见：
+Development workflow, tests, the complete environment variable reference, single-port implementation details and release instructions:
 
-- [DESIGN.md](DESIGN.md) — 架构、协议与设计决策
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — 开发流程、环境变量、测试、发布
-- [CHANGELOG.md](CHANGELOG.md) — 版本变更记录
+- [DESIGN.md](DESIGN.md) — Architecture, protocol and design decisions
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — Development workflow, environment variables, tests, packaging
+- [CHANGELOG.md](CHANGELOG.md) — Change history
 
-当前状态：65 个工具，headless 路径经过真实 Mindustry v160.8 端到端验证；桌面真实帧抓取在无显示环境未实测；OAuth/动态 token 未实现；npm 包发布流程已配置但尚未实际发布到 npm registry。
+Current status: 65 tools, headless path verified end-to-end against real Mindustry v160.8; real desktop frame capture has not been tested in a display environment; OAuth and dynamic tokens are not implemented; the npm publishing workflow is configured but the package has not been published to the npm registry yet.
