@@ -210,6 +210,9 @@ jobs:
             echo "NPM_TOKEN not configured; using npm trusted publishing (GitHub OIDC)"
           else
             echo "Publishing with configured NPM_TOKEN (fallback until trusted publisher is configured)"
+            # npm exchanges OIDC first when GitHub Actions OIDC env is present; when falling back to a
+            # token explicitly, prevent OIDC from overriding the configured token.
+            unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN NPM_ID_TOKEN || true
           fi
           publish_pkg() {
             local dir="$1" name="$2"
