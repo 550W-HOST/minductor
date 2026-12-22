@@ -176,12 +176,14 @@ def main():
         mock_server.daemon_threads = True
         threading.Thread(target=mock_server.serve_forever, daemon=True).start()
         os.makedirs(os.path.dirname(mock_disc_path), exist_ok=True)
-        with open(mock_disc_path, "w", encoding="utf-8") as f:
-            json.dump({
-                "protocolVersion": 1, "modVersion": "0.1.0-mock", "sessionId": MOCK_SESSION,
-                "token": "mock-token", "host": "127.0.0.1", "httpPort": mock_port,
-                "pid": 999001, "mode": "headless", "startedAt": 1000,
-            }, f)
+        def write_mock_discovery():
+            with open(mock_disc_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "protocolVersion": 1, "modVersion": "0.1.0-mock", "sessionId": MOCK_SESSION,
+                    "token": "mock-token", "host": "127.0.0.1", "httpPort": mock_port,
+                    "pid": 999001, "mode": "headless", "startedAt": 1000,
+                }, f)
+        write_mock_discovery()
 
     # 1. daemon health / mod connectivity
     st, health = http("GET", "/v1/health")
@@ -727,7 +729,19 @@ def main():
     st, badp = tool("action.set_factory_plan", {"buildingId": fbid, "plan": 999}, expect_ok=False)
     if st == 200:
         fail(f"invalid factory plan accepted: {badp}")
-    ok(f"entity.get_building factory state + action.set_factory_plan ({first_plan})")
+    st, cq = tool("action.clear_factory_queue", {"buildingId": fbid})
+    if st != 200 or cq["data"]["status"] != "done":
+        fail(f"action.clear_factory_queue failed: {st} {cq}")
+    cqd = cq["data"]["data"]
+    if cqd.get("before", {}).get("unit") != first_plan or cqd.get("after", {}).get("currentPlan") != -1:
+        fail(f"clear_factory_queue before/after wrong: {cqd}")
+    fb3 = ok_tool("entity.get_building", {"id": fbid})["data"]
+    if fb3.get("factory", {}).get("currentPlan") != -1 or fb3.get("factory", {}).get("unit"):
+        fail(f"factory plan not cleared: {fb3.get('factory')}")
+    st, badcq = tool("action.clear_factory_queue", {"buildingId": repair_bid}, expect_ok=False)
+    if st != 422 or badcq.get("error", {}).get("code") != "not_factory":
+        fail(f"clear_factory_queue non-factory should be 422 not_factory: {st} {badcq}")
+    ok(f"entity.get_building factory state + action.set_factory_plan ({first_plan}) + clear_factory_queue")
 
     # 11. view.render_map png/svg/ascii
     st, res = tool("view.render_map", {"x": cx - 8, "y": cy - 6, "w": 24, "h": 16, "format": "png"})
@@ -839,7 +853,42 @@ def main():
         st, mock_stream = http("GET", f"/v1/stream?session={MOCK_SESSION}&since=0&types=mock.*&maxSeconds=1", timeout=8)
         if st != 200 or "mock.ready" not in json.dumps(mock_stream):
             fail(f"mock session stream failed: {st} {str(mock_stream)[:200]}")
-        ok("multi-bridge sessions (/v1/sessions + sessionId/stem routing + mock events)")
+        # hot reload: removing discovery file removes session via periodic scan
+        os.remove(mock_disc_path)
+        removed = False
+        end = time.time() + 5
+        while time.time() < end:
+            st, res = http("GET", "/v1/sessions")
+            if st == 200 and not any(s.get("sessionId") == MOCK_SESSION for s in res.get("sessions", [])):
+                removed = True
+                break
+            time.sleep(0.2)
+        if not removed:
+            fail("mock session was not removed after deleting discovery file")
+        st, gone = http("POST", "/v1/tools/call", {"name": "game.get_state", "args": {}, "session": MOCK_SESSION})
+        if st != 404:
+            fail(f"removed session routing should be 404, got {st} {gone}")
+        # recreate + manual refresh re-adds it and reconnects hub
+        write_mock_discovery()
+        st, refresh_res = http("POST", "/v1/sessions/refresh", {})
+        if st != 200 or refresh_res.get("refresh", {}).get("count", 0) < 2:
+            fail(f"POST /v1/sessions/refresh failed: {st} {refresh_res}")
+        end = time.time() + 6
+        readded = False
+        while time.time() < end:
+            st, res = http("GET", "/v1/sessions")
+            if st == 200:
+                me = next((s for s in res.get("sessions", []) if s.get("sessionId") == MOCK_SESSION), None)
+                if me and me.get("connected"):
+                    readded = True
+                    break
+            time.sleep(0.2)
+        if not readded:
+            fail("mock session was not re-added/connected after refresh")
+        st, routed3 = http("POST", "/v1/tools/call", {"name": "game.get_state", "args": {}, "session": MOCK_SESSION})
+        if st != 200 or routed3.get("data", {}).get("map", {}).get("name") != "MockMap":
+            fail(f"re-added session routing failed: {st} {routed3}")
+        ok("multi-bridge sessions (/v1/sessions + routing + hot reload add/remove/refresh)")
 
     # 13. CLI smoke
     bin_cli = os.path.join(REPO, "target/debug/minductor")
@@ -1146,10 +1195,14 @@ def main():
     if os.path.exists(sec_disc):
         os.remove(sec_disc)
     sec_env = env.copy()
-    sec_env["MINDUCTOR_BRIDGES"] = env.get("MINDUCTOR_DISCOVERY", "")
+    sec_bridges = env.get("MINDUCTOR_DISCOVERY", "")
+    if mock_disc_path:
+        sec_bridges += "," + mock_disc_path
+    sec_env["MINDUCTOR_BRIDGES"] = sec_bridges
     sec_env["MINDUCTOR_DAEMON_TOKENS"] = json.dumps([
         {"token": "scoped-core", "profile": "core", "readOnly": True},
         {"token": "scoped-logic", "profile": "logic"},
+        {"token": "scoped-limited", "profile": "core", "sessions": ["mock-session-0001"], "rateLimit": "1/2"},
     ])
     bin_daemon = os.path.join(REPO, "target/debug/minductord")
     sec_proc = subprocess.Popen(
@@ -1214,6 +1267,14 @@ def main():
         st, _, scoped_deny = sec_http("POST", "/v1/tools/call", {"name": "logic.list_processors", "args": {}}, token="scoped-core")
         if st != 403 or scoped_deny.get("error", {}).get("code") != "tool_not_allowed":
             fail(f"scoped token should deny out-of-profile tool: {st} {scoped_deny}")
+        if "token scope" not in scoped_deny.get("error", {}).get("message", "").lower() or "profile" not in scoped_deny.get("error", {}).get("message", "").lower():
+            fail(f"scoped token denial message should explain scope/profile: {scoped_deny}")
+        st, _, ref_deny = sec_http("POST", "/v1/sessions/refresh", {}, token="scoped-core")
+        if st != 403 or ref_deny.get("error", {}).get("code") != "forbidden":
+            fail(f"scoped token session refresh should be 403 forbidden: {st} {ref_deny}")
+        st, _, ref_ok = sec_http("POST", "/v1/sessions/refresh", {})
+        if st != 200 or not ref_ok.get("ok"):
+            fail(f"master session refresh failed: {st} {ref_ok}")
         st, _, unauth = sec_http("GET", "/v1/health", token="wrong-token")
         if st != 401:
             fail(f"invalid token should be 401: {st} {unauth}")
@@ -1244,7 +1305,32 @@ def main():
         st, _, logic_deny = sec_http("POST", "/v1/tools/call", {"name": "logic.list_processors", "args": {}}, token="scoped-logic")
         if st not in (200, 429):
             fail(f"scoped-logic read tool unexpected status: {st} {logic_deny}")
-        ok("daemon read-only + rate limit (429/Retry-After) + scoped tokens")
+        # per-token rate limit + session restriction
+        time.sleep(2.15)
+        st, _, lim_sessions = sec_http("GET", "/v1/sessions", token="scoped-limited")
+        if st != 200 or lim_sessions.get("count") != 1:
+            fail(f"scoped-limited sessions should only list its allowed mock session: {st} {lim_sessions}")
+        only = lim_sessions.get("sessions", [{}])[0]
+        if only.get("sessionId") != MOCK_SESSION:
+            fail(f"scoped-limited session mismatch: {only}")
+        st, _, deny_default = sec_http("POST", "/v1/tools/call", {"name": "game.get_state", "args": {}}, token="scoped-limited")
+        if st != 403 or deny_default.get("error", {}).get("code") != "session_not_allowed":
+            fail(f"scoped-limited default session should be denied: {st} {deny_default}")
+        st, _, lim_ok = sec_http("POST", "/v1/tools/call", {"name": "game.get_state", "args": {}, "session": "mock-bridge"}, token="scoped-limited")
+        if st != 200 or lim_ok.get("data", {}).get("map", {}).get("name") != "MockMap":
+            fail(f"scoped-limited allowed session call failed: {st} {lim_ok}")
+        st, hdrs2, lim_429 = sec_http("POST", "/v1/tools/call", {"name": "game.get_state", "args": {}, "session": MOCK_SESSION}, token="scoped-limited")
+        retry2 = hdrs2.get("Retry-After") or hdrs2.get("retry-after")
+        if st != 429 or lim_429.get("error", {}).get("code") != "rate_limited" or not retry2 or not lim_429["error"].get("retryable"):
+            fail(f"per-token rate limit should return 429 + Retry-After: {st} {hdrs2} {lim_429}")
+        st, _, lim_sessions2 = sec_http("GET", "/v1/sessions", token="scoped-limited")
+        if st != 200 or lim_sessions2.get("count") != 1:
+            fail(f"sessions listing should not be token-rate-limited: {st} {lim_sessions2}")
+        time.sleep(2.15)
+        st, _, lim_after = sec_http("POST", "/v1/tools/call", {"name": "game.get_state", "args": {}, "session": MOCK_SESSION}, token="scoped-limited")
+        if st != 200 or lim_after.get("data", {}).get("map", {}).get("name") != "MockMap":
+            fail(f"scoped-limited token rate should reset: {st} {lim_after}")
+        ok("daemon read-only + rate limit (429/Retry-After) + scoped tokens (profile/sessions/token rate limit)")
     finally:
         if sec_proc.poll() is None:
             sec_proc.terminate()

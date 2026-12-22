@@ -546,6 +546,12 @@ impl DaemonClient {
         self.get("/v1/sessions", &[]).await
     }
 
+    pub async fn refresh_sessions(&self) -> Result<Value, ClientError> {
+        let url = format!("{}/v1/sessions/refresh", self.base_url);
+        let resp = self.auth(self.http.post(url)).send().await?;
+        decode_response(resp).await
+    }
+
     pub async fn tools(
         &self,
         profile: Option<&str>,

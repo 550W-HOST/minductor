@@ -47,6 +47,20 @@ fn main() {
                     i += 1;
                 }
             }
+            "--bridges-dir" => {
+                if let Some(v) = args.get(i + 1) {
+                    opts.bridges_dir = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
+            "--bridge-refresh-ms" => {
+                if let Some(v) = args.get(i + 1) {
+                    if let Ok(ms) = v.parse::<u64>() {
+                        opts.bridge_refresh_ms = ms.clamp(200, 60000);
+                    }
+                    i += 1;
+                }
+            }
             "--scoped-tokens" => {
                 if let Some(v) = args.get(i + 1) {
                     opts.scoped_tokens = Some(v.clone());

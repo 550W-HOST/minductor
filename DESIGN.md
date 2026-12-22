@@ -111,6 +111,7 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 - `repair {buildingId?|x,y, timeoutTicks?}`：同队受损建筑修复；assistant 移动到 `buildRange` 内并调用原生 `Building.heal()`，以 `buildSpeed * buildSpeedMultiplier * rules.buildSpeed(team)` 计算速率，直到回满/超时/取消；已满血立即返回 `alreadyFull`。
 - `research {name}`：查找内容与 TechNode，校验父节点前置（campaign 下要求已解锁/已研究，sandbox 下内容视为可用），按 `node.requirements`/`content.researchRequirements()` 计算成本；campaign 且非 infiniteResources 时从 core 扣除资源，sandbox/infiniteResources 时 `costWaived=true`；调用 `UnlockableContent.unlock()`、加入 `rules.researched`，并触发 `tech.researched` 事件；重复调用返回 `alreadyResearched`。
 - `set_factory_plan {buildingId?|x,y, plan?|tier?|unit?}`：为 `UnitFactory`/`UnitAssembler` 选择生产计划（index/tier 或 unit 名）；Reconstructor 返回 `not_plan_configurable`（升级由 payload 单位决定）。
+- `clear_factory_queue {buildingId?|x,y}`：校验同队/交互范围/建筑类型；UnitFactory 置 `currentPlan=-1`，UnitAssembler 清空 payload 队列与 progress；返回 `{before,after,cleared,factory}` 并触发 `factory.queue_cleared`；Reconstructor 返回 422 `not_supported`，其它建筑 422 `not_factory`。
 - `possess {unitId}`：校验 `rules.possessionAllowed`、同队、非自身、非玩家控制、`unit.type.playerControllable`；取消当前 assistant 活跃 op，保存原 assistant body/`AssistantController` 与目标原 controller，将 `assistant` 切换到目标并挂新 `AssistantController`；数据返回 `unitId/type/homeAssistantId/previousController`。
 - `release`：取消活跃 op，恢复被附身单位原 controller/AI（或 resetController），恢复停靠的 home body 与其 controller（若 home 丢失则在 core 重新生成），返回 `assistantId/restoredController/restoredHome`；未附身返回 409 `not_possessing`。
 - `damage_building {buildingId?|x,y, amount?}` / `set_health {buildingId?|x,y, health}`：仅 `MINDUCTOR_ENABLE_DEBUG=1`，用于修复测试。
@@ -255,6 +256,7 @@ allowed(tool) = profile_allows(category)
 | `action.repair` | action | write | `{buildingId?\|x,y, timeoutTicks?}` → 原生 heal 至满血/超时/取消 |
 | `action.research` | action | write | `{name}` → 校验前置/扣费/解锁，返回 researched/costWaived/deducted |
 | `action.set_factory_plan` | action | write | `{buildingId?\|x,y, plan?\|tier?\|unit?}` → UnitFactory/UnitAssembler 计划 |
+| `action.clear_factory_queue` | action | write | `{buildingId?\|x,y}` → 清空 UnitFactory/UnitAssembler 队列并返回 before/after |
 | `action.possess` | action | write | `{unitId}` → 附身同队可操控单位（rules.possessionAllowed），保存 home body/原 controller |
 | `action.release` | action | write | `{}` → 恢复原 controller/AI + 恢复或重生 assistant body |
 | `action.get` | action | read | `{opId\|op_id}` |
@@ -301,16 +303,22 @@ allowed(tool) = profile_allows(category)
 - **速率限制**：`MINDUCTOR_DAEMON_RATE_LIMIT=<requests>/<seconds>` 或 `--rate-limit`。滑动窗口限流仅作用于通过只读/权限检查后的 `/v1/tools/call`；超限返回 429 + header `Retry-After: <seconds>` + `{"ok":false,"error":{"code":"rate_limited","category":"rule","message":"...","retryable":true}}`；`/v1/health`、`/v1/sessions`、`/v1/events`、`/v1/stream`、`/v1/tools` 列表/搜索不受限。`RateLimiter` 使用可注入时钟做单元测试。
 - **scoped token**：可选 `MINDUCTOR_DAEMON_TOKENS` JSON 或 `MINDUCTOR_DAEMON_TOKENS_FILE`：
   ```json
-  [{"token":"tok-ro","profile":"builder","include":["game.*"],"exclude":["action.*"],"readOnly":true}]
+  [{"token":"tok-ro","profile":"builder","include":["game.*"],"exclude":["action.*"],"readOnly":true,
+    "rateLimit":"1/2","sessions":["mock-session-0001","mock-bridge"]}]
   ```
-  每项映射到独立 `TokenScope{profile,include,exclude,read_only}`；discovery 中主 token 始终为完整权限（向后兼容）。认证中间件按 token 解析 scope 并注入请求扩展；工具列出/搜索/描述/调用同时应用 token scope 与请求自带 profile/include/exclude 的交集，scoped `readOnly` 等同全局只读。非法/重复 token 或未知 profile 在 daemon 启动时报错。
-- **错误类别**：`input/rule/game/transport/internal/auth`；限流与只读均为 `rule` 类，便于 agent 区分参数/游戏/策略错误。
+  每项映射到独立 `TokenScope{is_master:false, profile,include,exclude,read_only, rate_limit, sessions}`；discovery 中主 token 始终 `is_master=true` 完整权限（向后兼容），只有主 token 可调用 `POST /v1/sessions/refresh`。认证中间件按 token 解析 scope 并注入请求扩展；工具列出/搜索/描述/调用同时应用 token scope 与请求自带 profile/include/exclude 的交集，scoped `readOnly` 等同全局只读；权限拒绝消息携带 scope/filter 描述（profile/include/exclude）便于排查。`rateLimit` 为每 token 独立滑动窗口（在全局限流之前检查，返回 429 + Retry-After）；`sessions` 限制可路由/可见的会话（`/v1/sessions` 已按 scope 过滤，`/v1/tools/call`、`/v1/events`、`/v1/stream` 对未授权会话返回 403 `session_not_allowed`，且该检查在限流计数之前）。非法/重复 token、未知 profile 或非法 rateLimit 在 daemon 启动时报错。
+- **错误类别**：`input/rule/game/transport/internal/auth`；限流、只读、session_not_allowed、forbidden 均为 `rule` 类，便于 agent 区分参数/游戏/策略错误。
 
 ### 5.5 事件 hub（daemon）
 
 daemon 支持多 bridge：默认路径来自 `MINDUCTOR_DISCOVERY`，或通过 `MINDUCTOR_BRIDGES`（逗号分隔文件） / `MINDUCTOR_BRIDGES_DIR`（扫描 `*.json`）配置多个 discovery。每个 bridge 拥有独立的 `EventHub` 与上游任务 `run_upstream_for_path`；主会话（列表第一项）保持所有旧接口默认行为。
 
-- 会话解析：`session` 参数可为 discovery 中的 `sessionId`、discovery 文件 stem（如 `mock-bridge`）或 `default`；`ToolCallRequest.session`、`/v1/events?session=`、`/v1/stream?session=` 均按此路由。工具 dispatch 通过 tokio task-local `CURRENT_MOD` 注入对应 `ModClient`，因此所有查询/动作/渲染工具自动作用在选定 bridge 上；`events.watch` 使用对应 bridge 的 hub。`GET /v1/sessions` 实时读取每个 discovery + 1.2s 超时 health 探测，返回 sessionId/pid/mode/map/connected/hub 状态。
+- 会话解析：`session` 参数可为 discovery 中的 `sessionId`、discovery 文件 stem（如 `mock-bridge`）或 `default`；`ToolCallRequest.session`、`/v1/events?session=`、`/v1/stream?session=` 均按此路由。工具 dispatch 通过 tokio task-local `CURRENT_MOD` 注入对应 `ModClient`，因此所有查询/动作/渲染工具自动作用在选定 bridge 上；`events.watch` 使用对应 bridge 的 hub。`GET /v1/sessions` 实时读取每个 discovery + 1.2s 超时 health 探测，返回 sessionId/pid/mode/map/connected/hub 状态（scoped token 仅看到允许的会话，并返回 `tokenSessions`）。
+- **热加载**：`BridgeRegistry` 保留显式路径列表与可选的 `MINDUCTOR_BRIDGES_DIR`；后台任务按 `MINDUCTOR_BRIDGE_REFRESH_MS`（默认 1000ms）周期扫描存在的显式文件与/或目录下 `*.json`，底层的 `refresh()` 也在启动时与 `POST /v1/sessions/refresh`（仅主 token）同步调用：
+  - 新出现的路径创建 `BridgeEntry`（新 EventHub + 上游任务）并加入路由/`/v1/sessions`；
+  - 消失的路径中止上游任务、调用 `hub.mark_removed()`（活动 SSE 流终止、状态标记 removed）并从 entries 移除（路由返回 404 `session_not_found`）；
+  - 已存在路径 mtime 变化时中止旧上游任务、标记 upstream 重连并在同一 hub 上重启 `run_upstream_for_path`（同 session 续传，session 变化由 hub 重置/发 gap）；
+  - 主路径优先保持 primary 标记，主路径移除后自动回退到首个可用会话；无任何会话时 health 返回 connected=false，工具调用返回 503 `no_bridge`。
 - 单上游任务 `run_upstream_for_path` 持续连接 mod `/v1/stream?since=...`，把事件写入内存 ring（容量 4096）。`/v1/events`、`/v1/stream`、`events.watch` 工具全部从对应 hub 读取：
 
 - **游标/回放**：`since<0` 从当前 `latestSeq` 之后开始；`since>=0` 从该 seq 之后开始；`since=0` 可回放 ring 内最旧到最新事件。`gap` 在 `oldestSeq > 0 && cursor < oldestSeq-1` 时为 true。

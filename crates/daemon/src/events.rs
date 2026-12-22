@@ -33,6 +33,7 @@ struct HubState {
     last_tick: i64,
     upstream_connected: bool,
     upstream_error: Option<String>,
+    removed: bool,
 }
 
 pub struct EventHub {
@@ -135,7 +136,20 @@ impl EventHub {
             "buffered": st.events.len(),
             "upstreamConnected": st.upstream_connected,
             "upstreamError": st.upstream_error,
+            "removed": st.removed,
         })
+    }
+
+    /// Mark this hub as belonging to a removed bridge; active SSE subscribers
+    /// terminate and status reflects the removal.
+    pub fn mark_removed(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.removed = true;
+            st.upstream_connected = false;
+            st.upstream_error = Some("bridge session removed".to_string());
+        }
+        self.bump();
     }
 
     pub fn ingest(&self, mut event: Value) {
@@ -203,6 +217,7 @@ impl EventHub {
                 }
                 let oldest = st.oldest_seq;
                 let gap = session_changed || (oldest > 0 && cursor < oldest - 1);
+                let removed = st.removed;
                 let mut matched: Vec<&StoredEvent> = st
                     .events
                     .iter()
@@ -225,6 +240,7 @@ impl EventHub {
                         "more": more,
                         "upstreamConnected": st.upstream_connected,
                         "upstreamError": st.upstream_error,
+                        "removed": removed,
                         "events": events,
                     });
                     Some((out, cursor))
@@ -323,6 +339,7 @@ impl EventHub {
                         st.oldest_seq,
                         st.last_tick,
                         st.session_generation,
+                        st.removed,
                         st.events
                             .iter()
                             .filter(|e| e.seq > cursor && matches_types(&types, &e.typ))
@@ -330,7 +347,10 @@ impl EventHub {
                             .collect::<Vec<StoredEvent>>(),
                     )
                 };
-                let (session, latest, oldest, tick, generation, matched) = snapshot;
+                let (session, latest, oldest, tick, generation, removed, matched) = snapshot;
+                if removed {
+                    return;
+                }
                 if session != last_session {
                     let previous = last_session.take();
                     last_session = session.clone();

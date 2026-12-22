@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,8 @@ pub struct DaemonOptions {
     pub read_only: bool,
     pub rate_limit: Option<String>,
     pub bridges: Vec<PathBuf>,
+    pub bridges_dir: Option<PathBuf>,
+    pub bridge_refresh_ms: u64,
     pub scoped_tokens: Option<String>,
 }
 
@@ -47,35 +50,24 @@ fn env_bool(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn discover_bridge_paths() -> Vec<PathBuf> {
+fn discover_explicit_bridge_paths() -> Vec<PathBuf> {
     if let Ok(list) = std::env::var("MINDUCTOR_BRIDGES") {
-        let paths: Vec<PathBuf> = list
+        return list
             .split(',')
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .collect();
-        if !paths.is_empty() {
-            return paths;
-        }
     }
-    if let Ok(dir) = std::env::var("MINDUCTOR_BRIDGES_DIR") {
-        let dir = dir.trim();
-        if !dir.is_empty() {
-            let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-                        .collect()
-                })
-                .unwrap_or_default();
-            paths.sort();
-            if !paths.is_empty() {
-                return paths;
-            }
-        }
-    }
-    vec![default_bridge_discovery()]
+    Vec::new()
+}
+
+fn discover_bridges_dir() -> Option<PathBuf> {
+    std::env::var("MINDUCTOR_BRIDGES_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 fn scoped_tokens_from_env() -> Option<String> {
@@ -107,7 +99,21 @@ impl Default for DaemonOptions {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
-            bridges: discover_bridge_paths(),
+            bridges: {
+                let explicit = discover_explicit_bridge_paths();
+                let dir = discover_bridges_dir();
+                if explicit.is_empty() && dir.is_none() {
+                    vec![default_bridge_discovery()]
+                } else {
+                    explicit
+                }
+            },
+            bridges_dir: discover_bridges_dir(),
+            bridge_refresh_ms: std::env::var("MINDUCTOR_BRIDGE_REFRESH_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|v| v.clamp(200, 60000))
+                .unwrap_or(1000),
             scoped_tokens: scoped_tokens_from_env(),
         }
     }
@@ -146,6 +152,7 @@ impl RateLimitConfig {
     }
 }
 
+#[derive(Debug)]
 pub struct RateLimiter {
     config: Option<RateLimitConfig>,
     hits: Mutex<VecDeque<Instant>>,
@@ -203,19 +210,25 @@ impl RateLimiter {
 
 #[derive(Debug, Clone)]
 struct TokenScope {
+    is_master: bool,
     profile: Option<String>,
     include: Vec<String>,
     exclude: Vec<String>,
     read_only: bool,
+    rate_limit: Option<Arc<RateLimiter>>,
+    sessions: Option<Vec<String>>,
 }
 
 impl TokenScope {
     fn full() -> Self {
         Self {
+            is_master: true,
             profile: None,
             include: Vec::new(),
             exclude: Vec::new(),
             read_only: false,
+            rate_limit: None,
+            sessions: None,
         }
     }
     fn filter(&self) -> Filter {
@@ -239,6 +252,10 @@ struct ScopedTokenConfig {
     exclude: Vec<String>,
     #[serde(default)]
     read_only: bool,
+    #[serde(default, alias = "rate_limit")]
+    rate_limit: Option<String>,
+    #[serde(default)]
+    sessions: Option<Vec<String>>,
 }
 
 fn parse_scoped_tokens(raw: Option<&str>) -> anyhow::Result<Vec<(String, TokenScope)>> {
@@ -271,29 +288,90 @@ fn parse_scoped_tokens(raw: Option<&str>) -> anyhow::Result<Vec<(String, TokenSc
             .profile
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty());
+        let rate_limit = match cfg
+            .rate_limit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(spec) => {
+                Some(Arc::new(RateLimiter::new(Some(spec)).map_err(|e| {
+                    anyhow::anyhow!("invalid token rateLimit '{spec}': {e}")
+                })?))
+            }
+            None => None,
+        };
+        let sessions = cfg.sessions.map(|list| {
+            list.into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        });
         out.push((
             token,
             TokenScope {
+                is_master: false,
                 profile,
                 include: split_list(&cfg.include),
                 exclude: split_list(&cfg.exclude),
                 read_only: cfg.read_only,
+                rate_limit,
+                sessions,
             },
         ));
     }
     Ok(out)
 }
 
-#[derive(Clone)]
 struct BridgeEntry {
     id: String,
     path: PathBuf,
-    primary: bool,
+    primary: Arc<AtomicBool>,
     hub: Arc<events::EventHub>,
+    mtime: Mutex<Option<std::time::SystemTime>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-struct BridgeRegistry {
-    entries: Vec<Arc<BridgeEntry>>,
+impl BridgeEntry {
+    fn new(path: PathBuf, primary: bool) -> Arc<Self> {
+        let id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bridge")
+            .to_string();
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let entry = Arc::new(Self {
+            id,
+            path,
+            primary: Arc::new(AtomicBool::new(primary)),
+            hub: events::EventHub::new(),
+            mtime: Mutex::new(mtime),
+            task: Mutex::new(None),
+        });
+        entry.start_upstream();
+        entry
+    }
+
+    fn start_upstream(self: &Arc<Self>) {
+        let hub = self.hub.clone();
+        let path = self.path.clone();
+        let handle = tokio::spawn(async move {
+            events::run_upstream_for_path(hub, path).await;
+        });
+        *self.task.lock().unwrap() = Some(handle);
+    }
+
+    fn stop_upstream(&self) {
+        if let Some(handle) = self.task.lock().unwrap().take() {
+            handle.abort();
+        }
+    }
+
+    fn is_primary(&self) -> bool {
+        self.primary.load(Ordering::SeqCst)
+    }
 }
 
 fn read_bridge_discovery(path: &Path) -> Result<BridgeDiscovery, String> {
@@ -301,52 +379,193 @@ fn read_bridge_discovery(path: &Path) -> Result<BridgeDiscovery, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-impl BridgeRegistry {
-    fn new(paths: Vec<PathBuf>) -> Arc<Self> {
-        let paths = if paths.is_empty() {
-            vec![default_bridge_discovery()]
-        } else {
-            paths
-        };
-        let mut entries = Vec::new();
-        for (index, path) in paths.into_iter().enumerate() {
-            let id = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("bridge")
-                .to_string();
-            let hub = events::EventHub::new();
-            let upstream_hub = hub.clone();
-            let upstream_path = path.clone();
-            tokio::spawn(async move {
-                events::run_upstream_for_path(upstream_hub, upstream_path).await;
-            });
-            entries.push(Arc::new(BridgeEntry {
-                id,
-                path,
-                primary: index == 0,
-                hub,
-            }));
-        }
-        Arc::new(Self { entries })
-    }
+#[derive(Debug, Default, Clone)]
+struct RefreshReport {
+    added: Vec<String>,
+    removed: Vec<String>,
+    updated: Vec<String>,
+    count: usize,
+}
 
-    fn default_entry(&self) -> Arc<BridgeEntry> {
-        self.entries
+impl RefreshReport {
+    fn changed(&self) -> bool {
+        !self.added.is_empty() || !self.removed.is_empty() || !self.updated.is_empty()
+    }
+    fn to_json(&self) -> Value {
+        json!({
+            "added": self.added,
+            "removed": self.removed,
+            "updated": self.updated,
+            "count": self.count
+        })
+    }
+}
+
+struct BridgeRegistry {
+    explicit: Vec<PathBuf>,
+    dir: Option<PathBuf>,
+    primary_path: Mutex<PathBuf>,
+    entries: Mutex<Vec<Arc<BridgeEntry>>>,
+}
+
+fn scan_bridge_sources(explicit: &[PathBuf], dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for path in explicit {
+        if path.is_file() && seen.insert(path.clone()) {
+            paths.push(path.clone());
+        }
+    }
+    if let Some(dir) = dir {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort();
+        for path in found {
+            if seen.insert(path.clone()) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+impl BridgeRegistry {
+    fn new(explicit: Vec<PathBuf>, dir: Option<PathBuf>) -> Arc<Self> {
+        let (explicit, dir) = if explicit.is_empty() && dir.is_none() {
+            (vec![default_bridge_discovery()], None)
+        } else {
+            (explicit, dir)
+        };
+        let primary_hint = explicit
             .first()
             .cloned()
-            .expect("bridge registry always has a primary entry")
+            .unwrap_or_else(default_bridge_discovery);
+        let registry = Arc::new(Self {
+            explicit,
+            dir,
+            primary_path: Mutex::new(primary_hint),
+            entries: Mutex::new(Vec::new()),
+        });
+        registry.refresh();
+        registry
+    }
+
+    fn refresh(&self) -> RefreshReport {
+        let desired = scan_bridge_sources(&self.explicit, self.dir.as_deref());
+        let desired_set: HashSet<PathBuf> = desired.iter().cloned().collect();
+        let mut report = RefreshReport::default();
+        let current = self.entries.lock().unwrap().clone();
+        let mut kept: Vec<Arc<BridgeEntry>> = Vec::new();
+        for entry in current {
+            if desired_set.contains(&entry.path) {
+                kept.push(entry);
+            } else {
+                entry.stop_upstream();
+                entry.hub.mark_removed();
+                report.removed.push(entry.id.clone());
+            }
+        }
+        let mut next: Vec<Arc<BridgeEntry>> = Vec::new();
+        for path in desired {
+            if let Some(existing) = kept.iter().find(|e| e.path == path).cloned() {
+                let mtime = std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                let changed = {
+                    let mut guard = existing.mtime.lock().unwrap();
+                    if let Some(mtime) = mtime {
+                        if let Some(previous) = *guard {
+                            if previous != mtime {
+                                *guard = Some(mtime);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            *guard = Some(mtime);
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    existing.stop_upstream();
+                    existing.hub.set_upstream_status(
+                        false,
+                        Some("discovery changed; reconnecting".to_string()),
+                    );
+                    existing.start_upstream();
+                    report.updated.push(existing.id.clone());
+                }
+                next.push(existing);
+            } else {
+                let entry = BridgeEntry::new(path, false);
+                report.added.push(entry.id.clone());
+                next.push(entry);
+            }
+        }
+        let mut primary_guard = self.primary_path.lock().unwrap();
+        if !next.iter().any(|e| e.path == *primary_guard) {
+            if let Some(first) = next.first() {
+                *primary_guard = first.path.clone();
+            }
+        }
+        let primary_path = primary_guard.clone();
+        for entry in &next {
+            entry
+                .primary
+                .store(entry.path == primary_path, Ordering::SeqCst);
+        }
+        report.count = next.len();
+        *self.entries.lock().unwrap() = next;
+        report
+    }
+
+    fn entries(&self) -> Vec<Arc<BridgeEntry>> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    fn default_entry(&self) -> Option<Arc<BridgeEntry>> {
+        let entries = self.entries();
+        entries
+            .iter()
+            .find(|e| e.is_primary())
+            .cloned()
+            .or_else(|| entries.first().cloned())
     }
 
     fn resolve(&self, session: Option<&str>) -> Result<Arc<BridgeEntry>, ToolError> {
+        let entries = self.entries();
         let requested = session.map(str::trim).filter(|s| !s.is_empty());
         let Some(requested) = requested else {
-            return Ok(self.default_entry());
+            return self.default_entry().ok_or_else(|| {
+                ToolError::new(
+                    503,
+                    "no_bridge",
+                    "transport",
+                    "No bridge session is available",
+                )
+            });
         };
         if requested == "default" {
-            return Ok(self.default_entry());
+            return self.default_entry().ok_or_else(|| {
+                ToolError::new(
+                    503,
+                    "no_bridge",
+                    "transport",
+                    "No bridge session is available",
+                )
+            });
         }
-        for entry in &self.entries {
+        for entry in &entries {
             if entry.id == requested {
                 return Ok(entry.clone());
             }
@@ -361,6 +580,35 @@ impl BridgeRegistry {
             "session_not_found",
             "input",
             format!("Unknown bridge session: {requested}"),
+        ))
+    }
+}
+
+fn session_allowed(scope: &TokenScope, entry: &BridgeEntry) -> Result<(), ToolError> {
+    let Some(allowed) = &scope.sessions else {
+        return Ok(());
+    };
+    let session_id = read_bridge_discovery(&entry.path)
+        .ok()
+        .map(|d| d.session_id);
+    let matched = allowed.iter().any(|pattern| {
+        pattern == "*"
+            || pattern == &entry.id
+            || pattern == entry.path.to_string_lossy().as_ref()
+            || session_id.as_deref() == Some(pattern.as_str())
+    });
+    if matched {
+        Ok(())
+    } else {
+        Err(ToolError::new(
+            403,
+            "session_not_allowed",
+            "rule",
+            format!(
+                "Token scope does not allow session '{}' (allowed: {})",
+                entry.id,
+                allowed.join(",")
+            ),
         ))
     }
 }
@@ -922,6 +1170,20 @@ fn build_registry() -> Vec<ToolSpec> {
             vec![json!({})],
         ),
         spec(
+            "action.clear_factory_queue", "action", "Clear a factory production queue/plan",
+            "Clears the active production plan/queue of a UnitFactory (currentPlan=-1) or UnitAssembler (payload queue + progress), returning before/after state; Reconstructor returns not_supported.",
+            "write",
+            schema_object(
+                json!({
+                    "buildingId": prop("integer", "Factory building id"),
+                    "x": prop("integer", "Tile x of the factory"),
+                    "y": prop("integer", "Tile y of the factory")
+                }),
+                vec![],
+            ),
+            vec![json!({"buildingId": 42})],
+        ),
+        spec(
             "military.attack", "military", "Attack a unit, building or position",
             "Orders the assistant to attack a target unitId or buildingId, or fire at tile coordinates x,y. Operation completes when the target is destroyed (or when timeout elapses for position fire).",
             "write",
@@ -1383,6 +1645,14 @@ struct Filter {
 }
 
 impl Filter {
+    fn describe(&self) -> String {
+        format!(
+            "profile={}, include=[{}], exclude=[{}]",
+            self.profile.as_deref().unwrap_or("all"),
+            self.include.join(","),
+            self.exclude.join(",")
+        )
+    }
     fn matches_pattern(spec: &ToolSpec, pattern: &str) -> bool {
         let p = pattern.trim();
         if p.is_empty() {
@@ -1544,25 +1814,37 @@ async fn auth_middleware(
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
     let uptime = state.started.elapsed().as_secs();
     let primary = state.bridges.default_entry();
-    let discovery_label = primary.path.to_string_lossy().to_string();
-    let mod_info = match ModClient::from_discovery(&primary.path) {
-        Ok(client) => match client.health().await {
-            Ok(health) => json!({
-                "connected": true,
-                "health": health,
-                "discovery": discovery_label
-            }),
-            Err(e) => json!({
+    let (mod_info, events) = match &primary {
+        Some(entry) => {
+            let discovery_label = entry.path.to_string_lossy().to_string();
+            let mod_info = match ModClient::from_discovery(&entry.path) {
+                Ok(client) => match client.health().await {
+                    Ok(health) => json!({
+                        "connected": true,
+                        "health": health,
+                        "discovery": discovery_label
+                    }),
+                    Err(e) => json!({
+                        "connected": false,
+                        "error": e.to_string(),
+                        "discovery": discovery_label
+                    }),
+                },
+                Err(e) => json!({
+                    "connected": false,
+                    "error": e.to_string(),
+                    "discovery": discovery_label
+                }),
+            };
+            (mod_info, entry.hub.snapshot_status())
+        }
+        None => (
+            json!({
                 "connected": false,
-                "error": e.to_string(),
-                "discovery": discovery_label
+                "error": "No bridge discovery configured or available",
             }),
-        },
-        Err(e) => json!({
-            "connected": false,
-            "error": e.to_string(),
-            "discovery": discovery_label
-        }),
+            json!({"unavailable": true}),
+        ),
     };
     json_ok(json!({
         "ok": true,
@@ -1574,8 +1856,8 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
             "rateLimit": state.rate_limiter.describe()
         },
         "mod": mod_info,
-        "events": primary.hub.snapshot_status(),
-        "sessions": state.bridges.entries.len()
+        "events": events,
+        "sessions": state.bridges.entries().len()
     }))
 }
 
@@ -1752,14 +2034,14 @@ fn canonical_tool_name(tools: &[ToolSpec], name: &str) -> String {
     name.to_string()
 }
 
-fn rate_limited_response(retry_after: Duration) -> Response {
+fn rate_limited_response(retry_after: Duration, label: &str) -> Response {
     let seconds = retry_after.as_secs_f64().ceil().max(1.0) as u64;
     let body = ApiErrorBody {
         ok: false,
         error: ApiErrorInfo {
             code: "rate_limited".to_string(),
             category: "rule".to_string(),
-            message: format!("Rate limit exceeded; retry after {seconds}s"),
+            message: format!("{label} rate limit exceeded; retry after {seconds}s"),
             retryable: true,
         },
     };
@@ -1823,7 +2105,11 @@ async fn handle_call(
                 403,
                 "tool_not_allowed",
                 "rule",
-                &format!("Tool '{}' is not allowed by this token scope", spec.name),
+                &format!(
+                    "Tool '{}' is not allowed by this token scope ({})",
+                    spec.name,
+                    scope.filter().describe()
+                ),
                 false,
             )
         }
@@ -1842,8 +2128,9 @@ async fn handle_call(
                 "tool_not_allowed",
                 "rule",
                 &format!(
-                    "Tool '{}' is not allowed by the active profile/filter",
-                    spec.name
+                    "Tool '{}' is not allowed by the active profile/filter ({})",
+                    spec.name,
+                    filter.describe()
                 ),
                 false,
             )
@@ -1864,13 +2151,21 @@ async fn handle_call(
             false,
         );
     }
-    if let Err(retry) = state.rate_limiter.check() {
-        return rate_limited_response(retry);
-    }
     let entry = match state.bridges.resolve(request.session.as_deref()) {
         Ok(entry) => entry,
         Err(e) => return e.into_response(),
     };
+    if let Err(e) = session_allowed(&scope, &entry) {
+        return e.into_response();
+    }
+    if let Some(limiter) = &scope.rate_limit {
+        if let Err(retry) = limiter.check() {
+            return rate_limited_response(retry, "Token");
+        }
+    }
+    if let Err(retry) = state.rate_limiter.check() {
+        return rate_limited_response(retry, "Daemon");
+    }
     let client = match ModClient::from_discovery(&entry.path) {
         Ok(client) => client,
         Err(e) => return ToolError::from(e).into_response(),
@@ -1887,13 +2182,16 @@ async fn handle_call(
 }
 async fn handle_events(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<TokenScope>,
+    Extension(scope): Extension<TokenScope>,
     Query(q): Query<EventsQuery>,
 ) -> Response {
     let entry = match state.bridges.resolve(q.session.as_deref()) {
         Ok(entry) => entry,
         Err(e) => return e.into_response(),
     };
+    if let Err(e) = session_allowed(&scope, &entry) {
+        return e.into_response();
+    }
     let since = q.since.unwrap_or(-1);
     let timeout_ms = q.timeout_ms.unwrap_or(0);
     let max = q.max.unwrap_or(100);
@@ -1906,13 +2204,16 @@ async fn handle_events(
 
 async fn handle_stream(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<TokenScope>,
+    Extension(scope): Extension<TokenScope>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
     let entry = match state.bridges.resolve(q.session.as_deref()) {
         Ok(entry) => entry,
         Err(e) => return e.into_response(),
     };
+    if let Err(e) = session_allowed(&scope, &entry) {
+        return e.into_response();
+    }
     let rx = entry.hub.spawn_stream(
         q.since.unwrap_or(-1),
         q.types.as_deref().unwrap_or(""),
@@ -1941,10 +2242,17 @@ async fn handle_stream(
 
 async fn handle_sessions(
     State(state): State<Arc<AppState>>,
-    Extension(_scope): Extension<TokenScope>,
+    Extension(scope): Extension<TokenScope>,
 ) -> Response {
     let mut sessions = Vec::new();
-    for entry in &state.bridges.entries {
+    let mut visible_primary_id: Option<String> = None;
+    for entry in state.bridges.entries() {
+        if session_allowed(&scope, &entry).is_err() {
+            continue;
+        }
+        if entry.is_primary() {
+            visible_primary_id = Some(entry.id.clone());
+        }
         let discovery = read_bridge_discovery(&entry.path).ok();
         let (connected, health) = match ModClient::from_discovery(&entry.path) {
             Ok(client) => {
@@ -1968,7 +2276,7 @@ async fn handle_sessions(
         sessions.push(json!({
             "id": entry.id,
             "sessionId": session_id,
-            "primary": entry.primary,
+            "primary": entry.is_primary(),
             "discovery": entry.path.to_string_lossy(),
             "connected": connected,
             "pid": discovery.as_ref().map(|d| d.pid)
@@ -1984,13 +2292,43 @@ async fn handle_sessions(
             "hub": entry.hub.snapshot_status()
         }));
     }
+    let default_session = visible_primary_id.or_else(|| {
+        sessions
+            .first()
+            .and_then(|s| s.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    });
     json_ok(json!({
         "ok": true,
         "count": sessions.len(),
-        "defaultSession": state.bridges.default_entry().id,
+        "defaultSession": default_session,
+        "tokenSessions": scope.sessions,
         "sessions": sessions
     }))
 }
+
+async fn handle_sessions_refresh(
+    State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<TokenScope>,
+) -> Response {
+    if !scope.is_master {
+        return error_response(
+            403,
+            "forbidden",
+            "rule",
+            "Session refresh requires the master daemon token",
+            false,
+        );
+    }
+    let report = state.bridges.refresh();
+    json_ok(json!({
+        "ok": true,
+        "count": report.count,
+        "refresh": report.to_json()
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Tool dispatch
 // ---------------------------------------------------------------------------
@@ -2644,6 +2982,30 @@ async fn dispatch(
                 format!("possess {utype} #{unit_id} -> {status} ({op_id})"),
                 op,
             ))
+        }
+        "action.clear_factory_queue" => {
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("clear_factory_queue"));
+            copy_arg(args, &mut body, "buildingId", &["building_id"]);
+            copy_arg(args, &mut body, "x", &[]);
+            copy_arg(args, &mut body, "y", &[]);
+            if body.get("buildingId").is_none()
+                && !(body.get("x").is_some() && body.get("y").is_some())
+            {
+                return Err(ToolError::input("provide buildingId or both x and y"));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let before = op
+                .pointer("/data/before/unit")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let text = match before {
+                Some(unit) => format!("cleared factory queue (previous plan: {unit}, {op_id})"),
+                None => format!("cleared factory queue ({op_id})"),
+            };
+            Ok(ToolResult::new(text, op))
         }
         "action.release" => {
             let modc = get_mod().await?;
@@ -3545,7 +3907,26 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     let rate_limiter = RateLimiter::new(opts.rate_limit.as_deref())
         .map_err(|e| anyhow::anyhow!("invalid rate limit (expected <requests>/<seconds>): {e}"))?;
     let scoped_tokens = parse_scoped_tokens(opts.scoped_tokens.as_deref())?;
-    let bridges = BridgeRegistry::new(opts.bridges.clone());
+    let bridges = BridgeRegistry::new(opts.bridges.clone(), opts.bridges_dir.clone());
+    let refresh_bridges = bridges.clone();
+    let refresh_ms = opts.bridge_refresh_ms;
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(refresh_ms));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let report = refresh_bridges.refresh();
+            if report.changed() {
+                eprintln!(
+                    "[minductord] bridge sessions refreshed: +{} -{} ~{} (total {})",
+                    report.added.len(),
+                    report.removed.len(),
+                    report.updated.len(),
+                    report.count
+                );
+            }
+        }
+    });
     let state = Arc::new(AppState {
         token: token.clone(),
         scoped_tokens,
@@ -3559,6 +3940,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/v1/health", get(handle_health))
         .route("/v1/sessions", get(handle_sessions))
+        .route("/v1/sessions/refresh", post(handle_sessions_refresh))
         .route("/v1/tools", get(handle_tools))
         .route("/v1/tools/search", get(handle_search))
         .route("/v1/tools/call", post(handle_call))
@@ -3737,11 +4119,20 @@ mod tests {
         assert!(parse_scoped_tokens(Some("not json")).is_err());
         assert!(parse_scoped_tokens(Some(r#"[{"token":"x","profile":"nope"}]"#)).is_err());
         assert!(parse_scoped_tokens(Some(r#"[{"token":"x"},{"token":"x"}]"#)).is_err());
+        let parsed_enh = parse_scoped_tokens(Some(
+            r#"[{"token":"tok-lim","profile":"core","rateLimit":"1/2","sessions":["mock-session-0001","mock-bridge"]}]"#,
+        ))
+        .unwrap();
+        assert!(parsed_enh[0].1.rate_limit.is_some());
+        assert_eq!(parsed_enh[0].1.sessions.as_ref().unwrap().len(), 2);
         let scope = TokenScope {
+            is_master: false,
             profile: Some("core".into()),
             include: Vec::new(),
             exclude: Vec::new(),
             read_only: true,
+            rate_limit: Some(Arc::new(RateLimiter::new(Some("1/2")).unwrap())),
+            sessions: Some(vec!["mock-bridge".into()]),
         };
         assert!(scope
             .filter()
@@ -3767,6 +4158,86 @@ mod tests {
                 vec![]
             ))
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn token_rate_limit_and_session_restriction_helpers() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(".minductor/tmp")
+            .join(format!("unit-bridge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let disc_path = dir.join("mock-bridge.json");
+        std::fs::write(
+            &disc_path,
+            r#"{"protocolVersion":1,"modVersion":"t","sessionId":"sid-123","token":"t","host":"127.0.0.1","httpPort":1,"pid":1,"mode":"headless","startedAt":0}"#,
+        )
+        .unwrap();
+        let entry = BridgeEntry::new(disc_path.clone(), true);
+        entry.stop_upstream();
+        let entry_ref = entry.as_ref();
+        let mut scope = TokenScope::full();
+        assert!(session_allowed(&scope, entry_ref).is_ok());
+        scope.is_master = false;
+        scope.sessions = Some(vec!["sid-123".into()]);
+        assert!(session_allowed(&scope, entry_ref).is_ok());
+        scope.sessions = Some(vec!["mock-bridge".into()]);
+        assert!(session_allowed(&scope, entry_ref).is_ok());
+        scope.sessions = Some(vec!["other".into()]);
+        let err = session_allowed(&scope, entry_ref).unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "session_not_allowed");
+        scope.rate_limit = Some(Arc::new(RateLimiter::new(Some("1/10")).unwrap()));
+        assert!(scope.rate_limit.as_ref().unwrap().check().is_ok());
+        assert!(scope.rate_limit.as_ref().unwrap().check().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bridge_registry_refresh_add_update_remove_single_entry() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(".minductor/tmp")
+            .join(format!("unit-registry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bridge.json");
+        let make_disc = |sid: &str| {
+            format!(
+                r#"{{"protocolVersion":1,"modVersion":"t","sessionId":"{sid}","token":"t","host":"127.0.0.1","httpPort":1,"pid":1,"mode":"headless","startedAt":0}}"#
+            )
+        };
+        std::fs::write(&path, make_disc("s1")).unwrap();
+        let registry = BridgeRegistry::new(Vec::new(), Some(dir.clone()));
+        // registry::new with explicit empty + dir set scans dir
+        let entries = registry.entries();
+        assert_eq!(entries.len(), 1);
+        let first_id = entries[0].id.clone();
+        assert_eq!(first_id, "bridge");
+        let first = entries[0].clone();
+        first.stop_upstream();
+        // Resolve by session id and stem.
+        assert_eq!(registry.resolve(Some("s1")).unwrap().id, "bridge");
+        assert_eq!(registry.resolve(Some("bridge")).unwrap().id, "bridge");
+        assert!(registry.resolve(Some("nope")).is_err());
+        // Rewrite with a later mtime => updated report and reconnection task started.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, make_disc("s2")).unwrap();
+        let report = registry.refresh();
+        assert!(report.updated.contains(&"bridge".to_string()), "{report:?}");
+        let entries = registry.entries();
+        assert_eq!(entries.len(), 1);
+        entries[0].stop_upstream();
+        assert_eq!(registry.resolve(Some("s2")).unwrap().id, "bridge");
+        // Remove file => removed and mark hub removed.
+        std::fs::remove_file(&path).unwrap();
+        let report = registry.refresh();
+        assert!(report.removed.contains(&"bridge".to_string()), "{report:?}");
+        assert_eq!(registry.entries().len(), 0);
+        assert!(registry.default_entry().is_none());
+        assert!(registry.resolve(Some("bridge")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

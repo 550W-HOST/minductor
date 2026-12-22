@@ -771,7 +771,7 @@ public final class GameBridge {
                 "pause", "resume", "start_wave", "attack", "follow", "configure",
                 "withdraw", "deposit", "command_units", "set_stance", "respawn",
                 "schematic_place", "repair", "research", "set_factory_plan",
-                "possess", "release"}) {
+                "clear_factory_queue", "possess", "release"}) {
             actions.add(kind);
         }
         if (debugEnabled()) {
@@ -2386,6 +2386,8 @@ public final class GameBridge {
                 return createResearch(request);
             case "set_factory_plan":
                 return createSetFactoryPlan(request);
+            case "clear_factory_queue":
+                return createClearFactoryQueue(request);
             case "possess":
                 return createPossess(request);
             case "release":
@@ -3589,6 +3591,64 @@ public final class GameBridge {
                 .put("changed", changed)
                 .put("rules", rulesSnapshot());
         return finishDone("set_rules", request, data);
+    }
+
+    private Jval createClearFactoryQueue(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        Building building = resolveBuilding(request, false);
+        if (building.team != assistant.team) {
+            throw new ApiException(422, "wrong_team", "Cannot configure another team's factory");
+        }
+        float distance = (float) Math.hypot(building.x() - assistant.x, building.y() - assistant.y);
+        if (distance > assistant.type.buildRange + Vars.tilesize * 2f) {
+            throw new ApiException(422, "out_of_range", "Factory is outside interaction range");
+        }
+        if (building instanceof UnitFactory.UnitFactoryBuild) {
+            UnitFactory.UnitFactoryBuild f = (UnitFactory.UnitFactoryBuild) building;
+            UnitFactory block = (UnitFactory) building.block;
+            Jval before = Jval.newObject().put("currentPlan", f.currentPlan).put("unit", "");
+            if (f.currentPlan >= 0 && f.currentPlan < block.plans.size) {
+                UnitFactory.UnitPlan p = block.plans.get(f.currentPlan);
+                if (p != null && p.unit != null) before.put("unit", p.unit.name);
+            }
+            f.currentPlan = -1;
+            f.noSleep();
+            Jval after = Jval.newObject().put("currentPlan", f.currentPlan).put("unit", "");
+            Jval data = Jval.newObject()
+                    .put("buildingId", building.id)
+                    .put("block", building.block.name)
+                    .put("type", "unit_factory")
+                    .put("before", before)
+                    .put("after", after)
+                    .put("cleared", true)
+                    .put("factory", factoryJson(building));
+            addEvent("factory.queue_cleared", data);
+            return finishDone("clear_factory_queue", request, data);
+        }
+        if (building instanceof UnitAssembler.UnitAssemblerBuild) {
+            UnitAssembler.UnitAssemblerBuild f = (UnitAssembler.UnitAssemblerBuild) building;
+            int beforeBlocks = f.blocks == null ? 0 : f.blocks.total();
+            float beforeProgress = f.progress;
+            if (f.blocks != null) f.blocks.clear();
+            f.progress = 0f;
+            f.droneProgress = 0f;
+            f.noSleep();
+            Jval data = Jval.newObject()
+                    .put("buildingId", building.id)
+                    .put("block", building.block.name)
+                    .put("type", "unit_assembler")
+                    .put("before", Jval.newObject().put("payloads", beforeBlocks).put("progress", round2(beforeProgress)))
+                    .put("after", Jval.newObject().put("payloads", 0).put("progress", 0))
+                    .put("cleared", true);
+            addEvent("factory.queue_cleared", data);
+            return finishDone("clear_factory_queue", request, data);
+        }
+        if (building instanceof Reconstructor.ReconstructorBuild) {
+            throw new ApiException(422, "not_supported",
+                    "Reconstructor has no production queue; upgrades follow the payload unit");
+        }
+        throw new ApiException(422, "not_factory", "Building is not a unit factory/assembler/reconstructor");
     }
 
     private Jval createDebugDamageBuilding(Jval request) throws ApiException {

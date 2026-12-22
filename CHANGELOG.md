@@ -5,6 +5,9 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 ## [Unreleased]
 
 ### Added
+- **Multi-bridge hot reload**: `BridgeRegistry` periodically scans explicit `MINDUCTOR_BRIDGES` files and `MINDUCTOR_BRIDGES_DIR` `*.json` (`MINDUCTOR_BRIDGE_REFRESH_MS`, default 1000ms); adds new sessions/hubs, removes missing ones (abort upstream + `EventHub::mark_removed` ends SSE), restarts upstream on discovery mtime changes with session-aware hub reset; `POST /v1/sessions/refresh` (master token only) and CLI `sessions --refresh`; `/v1/sessions` reports per-token filtered sessions. Unit tests + e2e mock add/remove/refresh.
+- **Scoped token enhancements**: per-token `rateLimit` (`<requests>/<seconds>`) checked before global limiter (429 + Retry-After); optional `sessions` allow-list (sessionId/discovery stem/`*`) enforced on `/v1/sessions`, `/v1/tools/call`, `/v1/events`, `/v1/stream` (403 `session_not_allowed` before quota consumption); clearer profile/include/exclude denial messages; master token remains full-access and required for session refresh unless scoped.
+- **action.clear_factory_queue**: clears UnitFactory currentPlan (`-1`) or UnitAssembler payload queue/progress, returns before/after + factory state, rejects Reconstructor (`not_supported`) and non-factories (`not_factory`), requires same team + interaction range; daemon tool + e2e. Tools 60→61.
 - **Daemon security**: read-only mode (`--read-only` / `MINDUCTOR_DAEMON_READ_ONLY=1`; write/admin tools return 403 `read_only`; CLI daemon/up and MCP flags); configurable sliding-window rate limit (`--rate-limit` / `MINDUCTOR_DAEMON_RATE_LIMIT=<requests>/<seconds>`, 429 + `retryable:true` + `Retry-After`, health/events/streams/sessions exempt); optional scoped tokens via `MINDUCTOR_DAEMON_TOKENS[_FILE]` (JSON `{token,profile?,include?,exclude?,readOnly?}`) with discovery master token compatibility. Unit tests + security daemon e2e.
 - **Multi-bridge session routing**: `MINDUCTOR_BRIDGES` / `MINDUCTOR_BRIDGES_DIR` discovery lists, per-bridge event hubs/upstream tasks, `GET /v1/sessions`, optional `session` on ToolCallRequest and `/v1/events` / `/v1/stream` (sessionId or discovery stem; default primary preserved), `CURRENT_MOD` task-local dispatch routing; client/CLI (`sessions`, `--session`) and MCP `--session` options. E2E starts a mock second bridge and verifies `/v1/sessions`, tool/event routing and unknown-session 404.
 - **entity.get_config_schema**: mod `/v1/config/schema` + client + daemon tool returning accepted config types, available item/liquid/block/unit/boolean options and currentConfig for safe `action.configure`. E2E verifies sorter schema and non-configurable block error.
@@ -32,7 +35,8 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
   - Integration suite expanded to 27 checks (adding multi-bridge mock routing, security daemon read-only/rate-limit/scoped tokens, config schema, CLI sessions).
 
 ### Notes
-- 60 daemon tools total.
+- 61 daemon tools total.
+- Desktop framebuffer still not exercised on a DISPLAY/GL machine in this environment (no `Xvfb`/`xvfb-run` and only the headless server jar are available); headless `view.get_frame` returns 501 as tested.
 - Desktop framebuffer capture is compile-verified and unit-tested on the daemon parsing side, but not exercised on a machine with DISPLAY/GL in this batch.
 - MCP server-initiated resource subscriptions are supported on Streamable HTTP only; stdio keeps request/response + resources/read and rejects `resources/subscribe` with -32601.
 - `game.set_rules` is restricted to admin profile (`debug` category) and requires `MINDUCTOR_ENABLE_DEBUG=1`.

@@ -42,11 +42,17 @@ enum Command {
         /// Comma-separated bridge discovery paths (multi-session routing)
         #[arg(long)]
         bridges: Option<String>,
+        /// Directory scanned for *.json bridge discoveries (hot reload)
+        #[arg(long)]
+        bridges_dir: Option<PathBuf>,
     },
-    /// List connected bridge sessions
+    /// List/refresh connected bridge sessions
     Sessions {
         #[arg(long)]
         json: bool,
+        /// Trigger POST /v1/sessions/refresh before listing
+        #[arg(long)]
+        refresh: bool,
     },
     /// Show daemon and mod status
     Status {
@@ -198,6 +204,7 @@ async fn run(cli: Cli) -> Result<()> {
             read_only,
             rate_limit,
             bridges,
+            bridges_dir,
         } => {
             let mut opts = minductor_daemon::DaemonOptions::default();
             if let Some(p) = port {
@@ -223,11 +230,40 @@ async fn run(cli: Cli) -> Result<()> {
                     .map(PathBuf::from)
                     .collect();
             }
+            if let Some(dir) = bridges_dir {
+                opts.bridges_dir = Some(dir);
+            }
             minductor_daemon::run_daemon(opts).await?;
             Ok(())
         }
-        Command::Sessions { json } => {
+        Command::Sessions { json, refresh } => {
             let daemon = ensure_daemon().await?;
+            if refresh {
+                let report = daemon.refresh_sessions().await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    return Ok(());
+                }
+                let added = report
+                    .pointer("/refresh/added")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let removed = report
+                    .pointer("/refresh/removed")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let updated = report
+                    .pointer("/refresh/updated")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                println!(
+                    "sessions refreshed: +{added} -{removed} ~{updated} (total {})",
+                    report.get("count").and_then(|v| v.as_u64()).unwrap_or(0)
+                );
+            }
             let value = daemon.sessions().await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&value)?);
