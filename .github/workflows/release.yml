@@ -170,9 +170,9 @@ jobs:
               --mod-jar ".npm-build/mod-jar/minductor-mod.jar" \
               --out-dir ".npm-build/packages/minductor-mcp-$platform"
           done
-          npm pack npm/minductor-mcp --pack-destination .npm-build/release --silent
+          npm pack ./npm/minductor-mcp --pack-destination .npm-build/release --silent
           for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
-            npm pack ".npm-build/packages/minductor-mcp-$platform" --pack-destination .npm-build/release --silent
+            npm pack "./.npm-build/packages/minductor-mcp-$platform" --pack-destination .npm-build/release --silent
           done
           cp .npm-build/mod-jar/minductor-mod.jar .npm-build/release/
           ls -lh .npm-build/release
@@ -188,9 +188,9 @@ jobs:
             exit 1
           fi
           for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
-            (cd ".npm-build/packages/minductor-mcp-$platform" && npm publish --access public --registry https://registry.npmjs.org)
+            (cd "./.npm-build/packages/minductor-mcp-$platform" && npm publish --access public --registry https://registry.npmjs.org)
           done
-          npm publish npm/minductor-mcp --access public --registry https://registry.npmjs.org
+          npm publish ./npm/minductor-mcp --access public --registry https://registry.npmjs.org
 
       - name: Create GitHub release and upload assets
         if: startsWith(github.ref, 'refs/tags/v')

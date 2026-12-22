@@ -59,7 +59,7 @@ jobs:
           node --check npm/scripts/make-platform-package.mjs
           node -e "const p=require('./npm/minductor-mcp/package.json'); for (const [k,v] of Object.entries(p.optionalDependencies)) { if (v !== p.version) throw new Error('optionalDependency ' + k + '@' + v + ' does not match ' + p.version); }"
           mkdir -p .minductor/tmp
-          npm pack npm/minductor-mcp --pack-destination .minductor/tmp --silent
+          npm pack ./npm/minductor-mcp --pack-destination .minductor/tmp --silent
 
       - name: Unit tests
         run: cargo test --workspace
