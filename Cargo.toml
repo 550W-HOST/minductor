@@ -28,3 +28,10 @@ thiserror = "2"
 anyhow = "1"
 ratatui = "0.30"
 crossterm = "0.29"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
