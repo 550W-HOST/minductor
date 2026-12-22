@@ -6,7 +6,7 @@ mod ui;
 use anyhow::{Context, Result};
 use base64::Engine;
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{Event, KeyEventKind};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -40,7 +40,8 @@ impl TerminalGuard {
         }));
         enable_raw_mode().context("enable raw mode")?;
         let mut out = std::io::stdout();
-        execute!(out, EnterAlternateScreen, Hide).context("enter alternate screen")?;
+        execute!(out, EnterAlternateScreen, EnableMouseCapture, Hide)
+            .context("enter alternate screen")?;
         let backend = CrosstermBackend::new(std::io::stdout());
         let terminal = Terminal::new(backend).context("create terminal")?;
         Ok(Self { terminal })
@@ -50,7 +51,7 @@ impl TerminalGuard {
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let mut out = std::io::stdout();
-    let _ = execute!(out, LeaveAlternateScreen, Show);
+    let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen, Show);
     let _ = out.flush();
 }
 
@@ -453,19 +454,25 @@ pub async fn run_tui(opts: TuiOptions) -> Result<()> {
                     let Some(msg) = maybe else { break };
                     match msg {
                         Msg::Input(event) => {
-                            if let Event::Key(key) = event {
-                                if key.kind != KeyEventKind::Release {
-                                    let outcome = app.handle_key(key);
-                                    if outcome.quit {
-                                        break;
-                                    }
-                                    for call in outcome.calls {
-                                        spawn_pending_call(&app.daemon, &tx, call);
-                                    }
-                                    if outcome.refresh {
-                                        spawn_refresh(&mut app, &tx);
-                                    }
+                            let outcome = match event {
+                                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                                    app.handle_key(key)
                                 }
+                                Event::Mouse(mouse) => {
+                                    let (w, h) = crossterm::terminal::size().unwrap_or((120, 40));
+                                    let area = ratatui::layout::Rect::new(0, 0, w, h);
+                                    app.handle_mouse(mouse, area)
+                                }
+                                _ => Default::default(),
+                            };
+                            if outcome.quit {
+                                break;
+                            }
+                            for call in outcome.calls {
+                                spawn_pending_call(&app.daemon, &tx, call);
+                            }
+                            if outcome.refresh {
+                                spawn_refresh(&mut app, &tx);
                             }
                         }
                         Msg::Refresh(result) => {

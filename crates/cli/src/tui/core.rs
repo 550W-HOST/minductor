@@ -1,9 +1,12 @@
 //! TUI state model, pure rendering helpers, input editing and key handling.
 
 use base64::Engine;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use minductor_client::DaemonClient;
 use minductor_protocol::{ToolImage, ToolResult, ToolSpec};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Color;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -752,6 +755,125 @@ pub struct ViewState {
     pub h: i32,
     pub map_w: i32,
     pub map_h: i32,
+}
+
+/// Screen-space rectangles computed from the terminal area, shared by drawing and mouse hits.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiLayout {
+    pub header: Rect,
+    pub main: Rect,
+    pub map_area: Rect,
+    pub side_area: Rect,
+    pub footer: Rect,
+    pub map_inner: Rect,
+    pub map_legend_h: u16,
+    pub sidebar_inner: Rect,
+    pub sidebar_tabs_row: Rect,
+    pub sidebar_content: Rect,
+}
+
+fn block_inner(rect: Rect) -> Rect {
+    Rect {
+        x: rect.x.saturating_add(1),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    }
+}
+
+pub fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
+    x >= rect.x
+        && y >= rect.y
+        && x < rect.x.saturating_add(rect.width)
+        && y < rect.y.saturating_add(rect.height)
+}
+
+pub fn compute_layout(area: Rect) -> UiLayout {
+    let chunks = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(3),
+        Constraint::Length(3),
+    ])
+    .split(area);
+    let header = chunks[0];
+    let main = chunks[1];
+    let footer = chunks[2];
+    let (map_area, side_area) = if main.width >= 100 {
+        let h = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(main);
+        (h[0], h[1])
+    } else {
+        let v =
+            Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(main);
+        (v[0], v[1])
+    };
+    let map_inner = block_inner(map_area);
+    let map_legend_h = if map_inner.height >= 4 { 1 } else { 0 };
+    let sidebar_inner = block_inner(side_area);
+    let sidebar_tabs_row = Rect {
+        x: sidebar_inner.x,
+        y: sidebar_inner.y,
+        width: sidebar_inner.width,
+        height: sidebar_inner.height.min(1),
+    };
+    let sidebar_content = Rect {
+        x: sidebar_inner.x,
+        y: sidebar_inner.y.saturating_add(1),
+        width: sidebar_inner.width,
+        height: sidebar_inner.height.saturating_sub(1),
+    };
+    UiLayout {
+        header,
+        main,
+        map_area,
+        side_area,
+        footer,
+        map_inner,
+        map_legend_h,
+        sidebar_inner,
+        sidebar_tabs_row,
+        sidebar_content,
+    }
+}
+
+/// Screen rectangle actually covered by viewport tiles (excludes borders, legend and blank area).
+pub fn map_cells_rect(layout: &UiLayout, view: &ViewState) -> Rect {
+    let avail_h = layout.map_inner.height.saturating_sub(layout.map_legend_h);
+    let cols = view.w.max(1).min(u16::MAX as i32) as u16;
+    let rows = view.h.max(1).min(u16::MAX as i32) as u16;
+    Rect {
+        x: layout.map_inner.x,
+        y: layout.map_inner.y,
+        width: cols.min(layout.map_inner.width),
+        height: rows.min(avail_h),
+    }
+}
+
+pub fn tab_label(index: usize, tab: Tab) -> String {
+    format!("{} {}", index + 1, tab.title())
+}
+
+/// Hit-test a mouse position against the sidebar tab row.
+pub fn tab_at(layout: &UiLayout, col: u16, row: u16) -> Option<Tab> {
+    let tabs = layout.sidebar_tabs_row;
+    if tabs.height == 0 || tabs.width == 0 || row != tabs.y || !rect_contains(tabs, col, row) {
+        return None;
+    }
+    let mut x = tabs.x;
+    let right = tabs.x.saturating_add(tabs.width);
+    for (i, tab) in Tab::ALL.iter().enumerate() {
+        let width = tab_label(i, *tab).chars().count() as u16;
+        let end = x.saturating_add(width);
+        if col >= x && col < end && col < right {
+            return Some(*tab);
+        }
+        x = end.saturating_add(1); // separator '│'
+        if x >= right {
+            break;
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1575,6 +1697,108 @@ impl App {
         out
     }
 
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect) -> KeyOutcome {
+        let mut out = KeyOutcome::default();
+        let layout = compute_layout(area);
+        if self.overlay.is_some() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_overlay(-1),
+                MouseEventKind::ScrollDown => self.scroll_overlay(1),
+                _ => {}
+            }
+            return out;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(tab) = tab_at(&layout, mouse.column, mouse.row) {
+                    self.selected_tab = tab;
+                    return out;
+                }
+                if self.view_initialized
+                    && self.area.is_some()
+                    && self.empty_state_message().is_empty()
+                {
+                    let cells = map_cells_rect(&layout, &self.view);
+                    if rect_contains(cells, mouse.column, mouse.row) {
+                        let mut tx = self.view.x + (mouse.column - cells.x) as i32;
+                        let mut ty = self.view.y + (mouse.row - cells.y) as i32;
+                        if self.view.map_w > 0 {
+                            tx = tx.clamp(0, self.view.map_w - 1);
+                        }
+                        if self.view.map_h > 0 {
+                            ty = ty.clamp(0, self.view.map_h - 1);
+                        }
+                        self.cursor = (tx, ty);
+                        self.cursor_initialized = true;
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if rect_contains(layout.map_area, mouse.column, mouse.row) {
+                    self.zoom(-4, &mut out);
+                } else if rect_contains(layout.side_area, mouse.column, mouse.row) {
+                    self.sidebar_up();
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if rect_contains(layout.map_area, mouse.column, mouse.row) {
+                    self.zoom(4, &mut out);
+                } else if rect_contains(layout.side_area, mouse.column, mouse.row) {
+                    self.sidebar_down();
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn scroll_overlay(&mut self, delta: i32) {
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        match overlay {
+            Overlay::Help { scroll } => {
+                let next = if delta < 0 {
+                    scroll.saturating_sub(1)
+                } else {
+                    scroll.saturating_add(1)
+                };
+                self.overlay = Some(Overlay::Help { scroll: next });
+            }
+            Overlay::Output {
+                title,
+                text,
+                scroll,
+            } => {
+                let next = if delta < 0 {
+                    scroll.saturating_sub(1)
+                } else {
+                    scroll.saturating_add(1)
+                };
+                self.overlay = Some(Overlay::Output {
+                    title,
+                    text,
+                    scroll: next,
+                });
+            }
+            Overlay::Palette(mut palette) => {
+                if matches!(palette.phase, PalettePhase::Search) {
+                    let query = palette.query.text();
+                    let len = filter_tools(&self.tools, &query).len();
+                    if len > 0 {
+                        if delta < 0 {
+                            palette.selected = palette.selected.saturating_sub(1);
+                        } else {
+                            palette.selected = (palette.selected + 1).min(len - 1);
+                        }
+                    }
+                }
+                self.overlay = Some(Overlay::Palette(palette));
+            }
+            other => self.overlay = Some(other),
+        }
+    }
+
     fn handle_overlay_key(&mut self, key: KeyEvent, out: &mut KeyOutcome) {
         let Some(overlay) = self.overlay.take() else {
             return;
@@ -2042,6 +2266,13 @@ pub fn help_lines() -> Vec<&'static str> {
         "  s                Save map render (PNG/SVG/ASCII) to .minductor/artifacts/",
         "  f                Filter (Events type filter / Tools keyword filter)",
         "  C(shift)         Cancel selected running op (Actions tab, confirms)",
+        "",
+        "Mouse",
+        "  Left click map   Move cursor to the clicked tile",
+        "  Wheel on map     Zoom in (scroll up) / zoom out (scroll down)",
+        "  Wheel on sidebar Scroll details/events/help or move list selection",
+        "  Click tabs       Switch sidebar tab (Details/Actions/Events/Tools/Help)",
+        "  Wheel in overlay Scroll help/output or move palette selection",
         "",
         "Map navigation",
         "  Arrows / W A D   Move cursor; pans viewport when cursor reaches the edge",

@@ -3,7 +3,9 @@ package minductor;
 import arc.Core;
 import arc.Events;
 import arc.math.geom.Vec2;
+import arc.struct.ObjectMap;
 import arc.struct.Seq;
+import arc.struct.StringMap;
 import arc.util.Log;
 import arc.util.serialization.Jval;
 
@@ -12,12 +14,17 @@ import mindustry.ai.UnitCommand;
 import mindustry.ai.UnitStance;
 import mindustry.ai.types.CommandAI;
 import mindustry.content.Blocks;
+import mindustry.content.TechTree;
 import mindustry.entities.units.AIController;
 import mindustry.core.GameState;
 import mindustry.ctype.ContentType;
 import mindustry.ctype.UnlockableContent;
 import mindustry.entities.units.BuildPlan;
 import mindustry.game.EventType;
+import mindustry.game.Objectives;
+import mindustry.game.Schematic;
+import mindustry.game.Schematics;
+import mindustry.game.SpawnGroup;
 import mindustry.game.Team;
 import mindustry.game.Teams;
 import mindustry.gen.Building;
@@ -28,6 +35,7 @@ import mindustry.logic.LExecutor;
 import mindustry.logic.LStatement;
 import mindustry.logic.LVar;
 import mindustry.type.Item;
+import mindustry.type.ItemSeq;
 import mindustry.type.ItemStack;
 import mindustry.type.Liquid;
 import mindustry.type.UnitType;
@@ -35,6 +43,7 @@ import mindustry.world.Block;
 import mindustry.world.Build;
 import mindustry.world.Tile;
 import mindustry.world.blocks.logic.LogicBlock;
+import mindustry.world.blocks.logic.MemoryBlock;
 import mindustry.world.blocks.storage.CoreBlock;
 import mindustry.world.blocks.storage.CoreBlock.CoreBuild;
 import mindustry.world.modules.ItemModule;
@@ -634,7 +643,8 @@ public final class GameBridge {
         Jval actions = Jval.newArray();
         for (String kind : new String[]{"move_to", "stop", "mine", "build", "deconstruct",
                 "pause", "resume", "start_wave", "attack", "follow", "configure",
-                "withdraw", "deposit", "command_units", "set_stance", "respawn"}) {
+                "withdraw", "deposit", "command_units", "set_stance", "respawn",
+                "schematic_place"}) {
             actions.add(kind);
         }
         if (debugEnabled()) {
@@ -645,7 +655,8 @@ public final class GameBridge {
         for (String endpoint : new String[]{"/v1/health", "/v1/capabilities", "/v1/state",
                 "/v1/tile", "/v1/area", "/v1/content", "/v1/units", "/v1/buildings",
                 "/v1/actions", "/v1/events", "/v1/stream", "/v1/logic/processors",
-                "/v1/logic/validate"}) {
+                "/v1/logic/validate", "/v1/logic/memories", "/v1/schematics/info",
+                "/v1/schematics/export", "/v1/tech", "/v1/waves", "/v1/rules"}) {
             endpoints.add(endpoint);
         }
         return Jval.newObject()
@@ -983,6 +994,562 @@ public final class GameBridge {
                     .put("playerControllable", unit.playerControllable);
         }
         return out;
+    }
+
+    private static MemoryBlock.MemoryBuild findMemoryBuild(int id) throws ApiException {
+        Building building = findBuildingById(id);
+        if (!(building instanceof MemoryBlock.MemoryBuild)) {
+            throw new ApiException(404, "memory_not_found", "Memory building not found: " + id);
+        }
+        return (MemoryBlock.MemoryBuild) building;
+    }
+
+    public Jval logicMemoriesJson() throws ApiException {
+        return call(() -> {
+            Jval memories = Jval.newArray();
+            int total = 0;
+            for (Building building : allBuildings()) {
+                if (!(building instanceof MemoryBlock.MemoryBuild)) continue;
+                total++;
+                if (memories.asArray().size >= 500) continue;
+                MemoryBlock block = building.block instanceof MemoryBlock ? (MemoryBlock) building.block : null;
+                memories.add(Jval.newObject()
+                        .put("id", building.id)
+                        .put("block", building.block == null ? "" : building.block.name)
+                        .put("team", building.team == null ? "" : building.team.name)
+                        .put("x", building.tileX())
+                        .put("y", building.tileY())
+                        .put("capacity", block == null ? 0 : block.memoryCapacity));
+            }
+            return Jval.newObject()
+                    .put("total", total)
+                    .put("count", memories.asArray().size)
+                    .put("truncated", total > memories.asArray().size)
+                    .put("memories", memories);
+        });
+    }
+
+    public Jval logicMemoryJson(int id) throws ApiException {
+        return call(() -> {
+            MemoryBlock.MemoryBuild memory = findMemoryBuild(id);
+            int capacity = memory.block instanceof MemoryBlock ? ((MemoryBlock) memory.block).memoryCapacity : 0;
+            double[] numbers = null;
+            Object[] objects = null;
+            try {
+                Field numberField = MemoryBlock.MemoryBuild.class.getDeclaredField("numberMemory");
+                numberField.setAccessible(true);
+                numbers = (double[]) numberField.get(memory);
+                Field objectField = MemoryBlock.MemoryBuild.class.getDeclaredField("objectMemory");
+                objectField.setAccessible(true);
+                objects = (Object[]) objectField.get(memory);
+            } catch (Throwable error) {
+                throw new ApiException(500, "memory_read_failed", "Failed to access memory arrays: " + error.getMessage());
+            }
+            Jval numberArray = Jval.newArray();
+            Jval objectArray = Jval.newArray();
+            for (int i = 0; i < capacity; i++) {
+                double value = numbers != null && i < numbers.length ? numbers[i] : 0;
+                if (Double.isNaN(value) || Double.isInfinite(value)) value = 0;
+                numberArray.add(value);
+                Object obj = objects != null && i < objects.length ? objects[i] : null;
+                if (obj == null) objectArray.add(Jval.read("null"));
+                else objectArray.add(String.valueOf(obj));
+            }
+            return Jval.newObject()
+                    .put("id", id)
+                    .put("block", memory.block == null ? "" : memory.block.name)
+                    .put("team", memory.team == null ? "" : memory.team.name)
+                    .put("x", memory.tileX())
+                    .put("y", memory.tileY())
+                    .put("capacity", capacity)
+                    .put("numbers", numberArray)
+                    .put("objects", objectArray);
+        });
+    }
+
+    public Jval logicWriteMemory(int id, int index, double value) throws ApiException {
+        return call(() -> {
+            MemoryBlock.MemoryBuild memory = findMemoryBuild(id);
+            int capacity = memory.block instanceof MemoryBlock ? ((MemoryBlock) memory.block).memoryCapacity : 0;
+            if (index < 0 || index >= capacity) {
+                throw new ApiException(400, "out_of_bounds", "Memory index " + index + " outside 0.." + (capacity - 1));
+            }
+            if (Double.isNaN(value) || Double.isInfinite(value)) {
+                throw new ApiException(400, "bad_request", "Memory value must be a finite number");
+            }
+            try {
+                Field numberField = MemoryBlock.MemoryBuild.class.getDeclaredField("numberMemory");
+                numberField.setAccessible(true);
+                double[] numbers = (double[]) numberField.get(memory);
+                if (numbers == null || index >= numbers.length) {
+                    throw new ApiException(422, "memory_not_writable", "Memory array is not available or too small");
+                }
+                numbers[index] = value;
+                Field objectField = MemoryBlock.MemoryBuild.class.getDeclaredField("objectMemory");
+                objectField.setAccessible(true);
+                Object[] objects = (Object[]) objectField.get(memory);
+                if (objects != null && index < objects.length) objects[index] = null;
+            } catch (ApiException error) {
+                throw error;
+            } catch (Throwable error) {
+                throw new ApiException(500, "memory_write_failed", "Failed to write memory: " + error.getMessage());
+            }
+            return Jval.newObject()
+                    .put("id", id)
+                    .put("index", index)
+                    .put("value", value);
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Schematics, tech tree, waves, rules
+    // ------------------------------------------------------------------
+
+    private static Jval stacksJson(ItemStack[] stacks) {
+        Jval arr = Jval.newArray();
+        if (stacks != null) {
+            for (ItemStack stack : stacks) {
+                if (stack == null || stack.item == null) continue;
+                arr.add(Jval.newObject().put("item", stack.item.name).put("amount", stack.amount));
+            }
+        }
+        return arr;
+    }
+
+    private static Schematic parseSchematic(String base64) throws ApiException {
+        if (base64 == null || base64.trim().isEmpty()) {
+            throw new ApiException(400, "bad_request", "Missing schematic base64 string");
+        }
+        try {
+            Schematic schematic = Schematics.readBase64(base64.trim());
+            if (schematic == null) {
+                throw new ApiException(422, "invalid_schematic", "Schematic data could not be decoded");
+            }
+            return schematic;
+        } catch (ApiException error) {
+            throw error;
+        } catch (Throwable error) {
+            throw new ApiException(422, "invalid_schematic",
+                    "Failed to parse schematic: " + error.getClass().getSimpleName() + ": " + error.getMessage());
+        }
+    }
+
+    private static String safeName(Schematic schematic) {
+        try {
+            String name = schematic.name();
+            return name == null ? "" : name;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String safeDescription(Schematic schematic) {
+        try {
+            String desc = schematic.description();
+            return desc == null ? "" : desc;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static Jval schematicJson(Schematic schematic, boolean includeTiles) {
+        Jval tags = Jval.newObject();
+        if (schematic.tags != null) {
+            for (String key : schematic.tags.keys()) {
+                String value = schematic.tags.get(key);
+                if (key != null) tags.put(key, value == null ? "" : value);
+            }
+        }
+        Jval labels = Jval.newArray();
+        if (schematic.labels != null) {
+            for (String label : schematic.labels) {
+                if (label != null) labels.add(label);
+            }
+        }
+        Jval out = Jval.newObject()
+                .put("name", safeName(schematic))
+                .put("description", safeDescription(schematic))
+                .put("width", schematic.width)
+                .put("height", schematic.height)
+                .put("tileCount", schematic.tiles == null ? 0 : schematic.tiles.size)
+                .put("hasCore", schematic.hasCore())
+                .put("powerProduction", round2(schematic.powerProduction()))
+                .put("powerConsumption", round2(schematic.powerConsumption()))
+                .put("requirements", requirementsJson(schematic.requirements()))
+                .put("labels", labels)
+                .put("tags", tags);
+        if (includeTiles && schematic.tiles != null) {
+            Jval tiles = Jval.newArray();
+            for (Schematic.Stile tile : schematic.tiles) {
+                if (tile == null || tile.block == null) continue;
+                Jval item = Jval.newObject()
+                        .put("block", tile.block.name)
+                        .put("x", tile.x)
+                        .put("y", tile.y)
+                        .put("rotation", tile.rotation & 3);
+                if (tile.config != null) item.put("config", String.valueOf(tile.config));
+                tiles.add(item);
+            }
+            out.put("tiles", tiles);
+        }
+        return out;
+    }
+
+    private static Jval requirementsJson(ItemSeq seq) {
+        Jval arr = Jval.newArray();
+        if (seq != null) {
+            for (ItemStack stack : seq.toArray()) {
+                if (stack == null || stack.item == null) continue;
+                arr.add(Jval.newObject().put("item", stack.item.name).put("amount", stack.amount));
+            }
+        }
+        return arr;
+    }
+
+    public Jval schematicInfo(String base64, boolean includeTiles) throws ApiException {
+        return call(() -> schematicJson(parseSchematic(base64), includeTiles));
+    }
+
+    public Jval schematicExport(int x, int y, int w, int h, String name, String description) throws ApiException {
+        return call(() -> {
+            int mapW = Vars.world.width();
+            int mapH = Vars.world.height();
+            if (w <= 0 || h <= 0 || w > 160 || h > 160) {
+                throw new ApiException(400, "bad_request", "Schematic export area must be between 1x1 and 160x160");
+            }
+            if (x < 0 || y < 0 || x + w > mapW || y + h > mapH) {
+                throw new ApiException(400, "out_of_bounds", "Area is outside the map bounds");
+            }
+            Seq<Schematic.Stile> stiles = new Seq<>();
+            for (int ty = y; ty < y + h; ty++) {
+                for (int tx = x; tx < x + w; tx++) {
+                    Tile tile = Vars.world.tile(tx, ty);
+                    if (tile == null || tile.build == null) continue;
+                    Building building = tile.build;
+                    if (building.block == null) continue;
+                    if (building.tileX() != tx || building.tileY() != ty) continue;
+                    Object config = null;
+                    try {
+                        config = building.config();
+                    } catch (Throwable ignored) {
+                    }
+                    stiles.add(new Schematic.Stile(building.block, tx - x, ty - y, config,
+                            (byte) (building.rotation & 3)));
+                }
+            }
+            if (stiles.size == 0) {
+                throw new ApiException(422, "no_buildings", "No buildings found inside the export area");
+            }
+            StringMap tags = new StringMap();
+            if (name != null && !name.isEmpty()) tags.put("name", name);
+            if (description != null && !description.isEmpty()) tags.put("description", description);
+            Schematic schematic = new Schematic(stiles, tags, w, h);
+            String base64;
+            try {
+                Schematics writer = Vars.schematics != null ? Vars.schematics : new Schematics();
+                base64 = writer.writeBase64(schematic);
+            } catch (Throwable error) {
+                throw new ApiException(500, "export_failed",
+                        "Failed to encode schematic: " + error.getClass().getSimpleName() + ": " + error.getMessage());
+            }
+            return schematicJson(schematic, true).put("base64", base64);
+        });
+    }
+
+    private Jval createSchematicPlace(Jval request) throws Exception {
+        requireGame();
+        String base64 = string(request, "base64");
+        int x = integer(request, "x");
+        int y = integer(request, "y");
+        int rotation = request.has("rotation") ? request.getInt("rotation", 0) : 0;
+        rotation = ((rotation % 4) + 4) % 4;
+        boolean instant = request.has("instant") && request.getBool("instant", false);
+        Schematic schematic = parseSchematic(base64);
+        if (rotation != 0) {
+            Schematic rotated = Schematics.rotate(schematic, rotation);
+            if (rotated != null) schematic = rotated;
+        }
+        if (x < 0 || y < 0 || x + schematic.width > Vars.world.width() || y + schematic.height > Vars.world.height()) {
+            throw new ApiException(400, "out_of_bounds", "Schematic placement is outside the map bounds");
+        }
+        Team team = assistant != null && assistant.team != null ? assistant.team : Vars.state.rules.defaultTeam;
+        // Mindustry's Schematics place/toPlans APIs take the schematic center tile;
+        // our public API treats x,y as the top-left corner.
+        int centerX = x + schematic.width / 2;
+        int centerY = y + schematic.height / 2;
+        if (instant) {
+            requireDebug();
+            try {
+                Schematics.place(schematic, centerX, centerY, team);
+            } catch (Throwable error) {
+                throw new ApiException(422, "place_failed",
+                        "Failed to place schematic: " + error.getClass().getSimpleName() + ": " + error.getMessage());
+            }
+            return finishDone("schematic_place", request, Jval.newObject()
+                    .put("x", x).put("y", y)
+                    .put("width", schematic.width).put("height", schematic.height)
+                    .put("tileCount", schematic.tiles == null ? 0 : schematic.tiles.size)
+                    .put("instant", true).put("built", true)
+                    .put("name", safeName(schematic)));
+        }
+        requireAssistant();
+        Seq<BuildPlan> plans;
+        try {
+            Schematics schematics = Vars.schematics != null ? Vars.schematics : new Schematics();
+            plans = schematics.toPlans(schematic, centerX, centerY);
+        } catch (Throwable error) {
+            throw new ApiException(422, "invalid_schematic",
+                    "Failed to convert schematic to build plans: " + error.getMessage());
+        }
+        if (plans == null || plans.size == 0) {
+            throw new ApiException(422, "empty_schematic", "Schematic contains no placeable blocks");
+        }
+        Jval targets = Jval.newArray();
+        for (BuildPlan plan : plans) {
+            if (plan == null || plan.block == null) continue;
+            if (!inBounds(plan.x, plan.y)) {
+                throw new ApiException(400, "out_of_bounds", "Schematic block is outside the map at " + plan.x + "," + plan.y);
+            }
+            targets.add(Jval.newObject()
+                    .put("x", plan.x).put("y", plan.y)
+                    .put("block", plan.block.name)
+                    .put("rotation", plan.rotation & 3));
+        }
+        if (targets.asArray().size == 0) {
+            throw new ApiException(422, "empty_schematic", "Schematic contains no placeable blocks");
+        }
+        assistant.updateBuilding(true);
+        for (BuildPlan plan : plans) {
+            if (plan != null && plan.block != null) assistant.addBuild(plan);
+        }
+        Op op = newOp("schematic_place", request);
+        op.targets = targets;
+        int timeoutTicks = request.has("timeoutTicks")
+                ? Math.max(0, Math.min(14400, request.getInt("timeoutTicks", 2400))) : 2400;
+        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
+        op.data = Jval.newObject()
+                .put("x", x).put("y", y)
+                .put("width", schematic.width).put("height", schematic.height)
+                .put("tileCount", targets.asArray().size)
+                .put("queued", true).put("built", false)
+                .put("name", safeName(schematic));
+        return op.toJson();
+    }
+
+    private void updateSchematicPlace(Op op, long tick) {
+        if (op.targets == null) return;
+        boolean remaining = false;
+        boolean dropped = false;
+        for (Jval target : op.targets.asArray()) {
+            int x = target.getInt("x", 0);
+            int y = target.getInt("y", 0);
+            String blockName = target.getString("block", "");
+            if (!inBounds(x, y)) continue;
+            Tile tile = Vars.world.tile(x, y);
+            if (tile != null && tile.build != null
+                    && tile.build.block != null && blockName.equals(tile.build.block.name)) {
+                continue;
+            }
+            remaining = true;
+            BuildPlan plan = null;
+            if (assistant != null) {
+                for (BuildPlan candidate : assistant.plans()) {
+                    if (candidate.x == x && candidate.y == y && candidate.block != null
+                            && blockName.equals(candidate.block.name)) {
+                        plan = candidate;
+                        break;
+                    }
+                }
+            }
+            if (plan == null) {
+                dropped = true;
+                break;
+            }
+        }
+        if (!remaining) {
+            finishOp(op, "done", null, null, Jval.newObject()
+                    .put("x", op.data == null ? 0 : op.data.getInt("x", 0))
+                    .put("y", op.data == null ? 0 : op.data.getInt("y", 0))
+                    .put("built", true)
+                    .put("tileCount", op.targets.asArray().size));
+        } else if (dropped) {
+            finishOp(op, "failed", "schematic_dropped", "One or more schematic build plans were dropped", op.data);
+        } else if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+            finishOp(op, "failed", "timeout", "Schematic placement did not finish in time", op.data);
+        } else {
+            emitProgress(op, 0.5f);
+        }
+    }
+
+    public Jval techTreeJson(String query, int limit, int offset) throws ApiException {
+        return call(() -> {
+            String needle = query == null ? "" : query.toLowerCase();
+            List<TechTree.TechNode> matched = new ArrayList<>();
+            if (TechTree.all != null) {
+                for (TechTree.TechNode node : TechTree.all) {
+                    if (node == null || node.content == null) continue;
+                    if (!needle.isEmpty()) {
+                        String name = node.content.name == null ? "" : node.content.name.toLowerCase();
+                        String nodeName = node.name == null ? "" : node.name.toLowerCase();
+                        String localized = node.content.localizedName == null ? "" : node.content.localizedName.toLowerCase();
+                        if (!name.contains(needle) && !nodeName.contains(needle) && !localized.contains(needle)) continue;
+                    }
+                    matched.add(node);
+                }
+            }
+            int from = Math.max(0, Math.min(offset, matched.size()));
+            int max = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 500));
+            int to = Math.min(matched.size(), from + max);
+            Jval nodes = Jval.newArray();
+            for (int i = from; i < to; i++) {
+                TechTree.TechNode node = matched.get(i);
+                UnlockableContent content = node.content;
+                Jval item = Jval.newObject()
+                        .put("content", content.name)
+                        .put("localizedName", content.localizedName == null ? "" : content.localizedName)
+                        .put("kind", content.getContentType() == null ? "" : content.getContentType().name())
+                        .put("name", node.name == null ? "" : node.name)
+                        .put("depth", node.depth)
+                        .put("requiresUnlock", node.requiresUnlock)
+                        .put("unlocked", content.unlockedNowHost())
+                        .put("requirements", stacksJson(node.requirements));
+                if (node.planet != null) item.put("planet", node.planet.name);
+                if (node.parent != null && node.parent.content != null) {
+                    item.put("parent", node.parent.content.name);
+                }
+                Jval children = Jval.newArray();
+                if (node.children != null) {
+                    for (TechTree.TechNode child : node.children) {
+                        if (child != null && child.content != null) children.add(child.content.name);
+                    }
+                }
+                item.put("children", children);
+                Jval objectives = Jval.newArray();
+                if (node.objectives != null) {
+                    for (Objectives.Objective objective : node.objectives) {
+                        if (objective == null) continue;
+                        objectives.add(objectiveJson(objective));
+                    }
+                }
+                item.put("objectives", objectives);
+                nodes.add(item);
+            }
+            return Jval.newObject()
+                    .put("total", matched.size())
+                    .put("offset", from)
+                    .put("limit", max)
+                    .put("count", to - from)
+                    .put("truncated", to < matched.size())
+                    .put("nodes", nodes);
+        });
+    }
+
+    private static Jval objectiveJson(Objectives.Objective objective) {
+        Jval out = Jval.newObject()
+                .put("type", objective.getClass().getSimpleName());
+        if (objective instanceof Objectives.Research || objective instanceof Objectives.Produce) {
+            UnlockableContent content = null;
+            if (objective instanceof Objectives.Research) content = ((Objectives.Research) objective).content;
+            else if (objective instanceof Objectives.Produce) content = ((Objectives.Produce) objective).content;
+            if (content != null) {
+                out.put("content", content.name)
+                        .put("localizedName", content.localizedName == null ? "" : content.localizedName);
+            }
+        } else if (objective instanceof Objectives.OnSector || objective instanceof Objectives.SectorComplete) {
+            mindustry.type.SectorPreset preset = objective instanceof Objectives.OnSector
+                    ? ((Objectives.OnSector) objective).preset
+                    : ((Objectives.SectorComplete) objective).preset;
+            if (preset != null) out.put("preset", preset.name);
+        } else if (objective instanceof Objectives.OnPlanet) {
+            mindustry.type.Planet planet = ((Objectives.OnPlanet) objective).planet;
+            if (planet != null) out.put("planet", planet.name);
+        }
+        try {
+            String display = objective.display();
+            if (display != null && !display.contains("???")) out.put("display", display);
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private static Jval spawnGroupJson(SpawnGroup group) {
+        Jval out = Jval.newObject()
+                .put("type", group.type == null ? "" : group.type.name)
+                .put("begin", group.begin)
+                .put("end", group.end)
+                .put("spacing", group.spacing)
+                .put("max", group.max)
+                .put("unitAmount", group.unitAmount)
+                .put("unitScaling", group.unitScaling)
+                .put("spawn", group.spawn)
+                .put("shields", group.shields)
+                .put("shieldScaling", group.shieldScaling);
+        if (group.team != null) out.put("team", group.team.name);
+        if (group.effect != null) out.put("effect", group.effect.name);
+        if (group.items != null && group.items.item != null) {
+            out.put("items", Jval.newObject().put("item", group.items.item.name).put("amount", group.items.amount));
+        }
+        if (group.payloads != null && group.payloads.size > 0) {
+            Jval payloads = Jval.newArray();
+            for (UnitType payload : group.payloads) {
+                if (payload != null) payloads.add(payload.name);
+            }
+            out.put("payloads", payloads);
+        }
+        return out;
+    }
+
+    public Jval wavesJson() throws ApiException {
+        return call(() -> {
+            Jval spawns = Jval.newArray();
+            if (Vars.state.rules.spawns != null) {
+                for (SpawnGroup group : Vars.state.rules.spawns) {
+                    if (group != null) spawns.add(spawnGroupJson(group));
+                }
+            }
+            Jval out = Jval.newObject()
+                    .put("wave", Vars.state.wave)
+                    .put("waveTime", round2(Vars.state.wavetime))
+                    .put("waveTimer", Vars.state.rules.waveTimer)
+                    .put("waves", Vars.state.rules.waves)
+                    .put("waveSpacing", Vars.state.rules.waveSpacing)
+                    .put("initialWaveSpacing", Vars.state.rules.initialWaveSpacing)
+                    .put("winWave", Vars.state.rules.winWave)
+                    .put("attackMode", Vars.state.rules.attackMode)
+                    .put("waveTeam", Vars.state.rules.waveTeam == null ? "" : Vars.state.rules.waveTeam.name)
+                    .put("mode", Vars.state.rules.mode() == null ? "" : Vars.state.rules.mode().name())
+                    .put("spawns", spawns);
+            return out;
+        });
+    }
+
+    public Jval rulesJson() throws ApiException {
+        return call(() -> {
+            mindustry.game.Rules rules = Vars.state.rules;
+            return Jval.newObject()
+                    .put("infiniteResources", rules.infiniteResources)
+                    .put("waveTimer", rules.waveTimer)
+                    .put("waves", rules.waves)
+                    .put("waveSending", rules.waveSending)
+                    .put("airUseSpawns", rules.airUseSpawns)
+                    .put("wavesSpawnAtCores", rules.wavesSpawnAtCores)
+                    .put("attackMode", rules.attackMode)
+                    .put("randomWaveAI", rules.randomWaveAI)
+                    .put("unitCapVariable", rules.unitCapVariable)
+                    .put("hideSpawns", rules.hideSpawns)
+                    .put("waveSpacing", round2(rules.waveSpacing))
+                    .put("initialWaveSpacing", round2(rules.initialWaveSpacing))
+                    .put("winWave", rules.winWave)
+                    .put("unitCap", rules.unitCap)
+                    .put("disableUnitCap", rules.disableUnitCap)
+                    .put("buildCostMultiplier", round2(rules.buildCostMultiplier))
+                    .put("unitBuildSpeedMultiplier", round2(rules.unitBuildSpeedMultiplier))
+                    .put("unitMineSpeedMultiplier", round2(rules.unitMineSpeedMultiplier))
+                    .put("mode", rules.mode() == null ? "" : rules.mode().name())
+                    .put("defaultTeam", rules.defaultTeam == null ? "" : rules.defaultTeam.name)
+                    .put("waveTeam", rules.waveTeam == null ? "" : rules.waveTeam.name)
+                    .put("paused", Vars.state.isPaused());
+        });
     }
 
     // ------------------------------------------------------------------
@@ -1329,6 +1896,8 @@ public final class GameBridge {
                 return createGive(request);
             case "spawn_unit":
                 return createSpawnUnit(request);
+            case "schematic_place":
+                return createSchematicPlace(request);
             default:
                 throw new ApiException(400, "unknown_action", "Unknown action kind: " + kind);
         }
@@ -2084,6 +2653,9 @@ public final class GameBridge {
                         break;
                     case "follow":
                         updateFollow(op, tick);
+                        break;
+                    case "schematic_place":
+                        updateSchematicPlace(op, tick);
                         break;
                     default:
                         break;

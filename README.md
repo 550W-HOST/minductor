@@ -103,7 +103,10 @@ minductor tui                    # 默认 400ms 刷新、36x22 视口
 minductor tui --refresh-ms 250 --width 44 --height 24
 ```
 
-TUI 面向人类调试与测试：实时显示 daemon/mod 状态、header 摘要与彩色示意地图（地形/矿/墙/建筑/单位/assistant 高亮/光标），右侧可切换 `Details` / `Actions` / `Events` / `Tools` / `Help` 面板。支持方向键/WASD 移动光标并推边平移、`+/-`/PgUp/PgDn 缩放、`g`/`c` 定位 assistant/core、`:`/`/` 打开工具搜索与参数编辑调用面板、`m`（move_to）、`b`（build）、`x`（deconstruct）、`i`（mine）、`p`（暂停/恢复）、`n`（start_wave）、`s`（渲染 PNG/SVG/ASCII 到 `.minductor/artifacts/`）、`?` 帮助、`q` 退出。工具面板会显示所有 profile 允许的 daemon 工具（含 `logic.*`/`military.*`/`debug.*` 等），可直接在界面中搜索结果、补全 JSON 参数并调用。
+TUI 面向人类调试与测试：实时显示 daemon/mod 状态、header 摘要与彩色示意地图（地形/矿/墙/建筑/单位/assistant 高亮/光标），右侧可切换 `Details` / `Actions` / `Events` / `Tools` / `Help` 面板。支持键盘与鼠标：
+- 键盘：方向键/WASD 移动光标并推边平移、`+/-`/PgUp/PgDn 缩放、`g`/`c` 定位 assistant/core、`:`/`/` 打开工具搜索与参数编辑调用面板、`m`（move_to）、`b`（build）、`x`（deconstruct）、`i`（mine）、`p`（暂停/恢复）、`n`（start_wave）、`s`（渲染 PNG/SVG/ASCII 到 `.minductor/artifacts/`）、`?` 帮助、`q` 退出。
+- 鼠标：地图左键点击选格、地图滚轮缩放、点击 Sidebar 顶部 tabs 切换面板、Sidebar / 浮层滚轮滚动列表或 Help/Output。
+工具面板会显示所有 profile 允许的 daemon 工具（含 `logic.*`/`military.*`/`schematic.*`/`debug.*` 等），可直接在界面中搜索结果、补全 JSON 参数并调用。
 
 非 TTY 环境会明确报错并非零退出；终端尺寸变化、窄屏布局和异常退出都做了恢复/保护。渲染结果默认落在 `.minductor/artifacts/`，不写 `/tmp`。
 
@@ -140,6 +143,16 @@ CLI 提供子命令 `minductor mcp`，也提供独立二进制 `minductor-mcp`�
 
 MCP 中 `api_*` 的 `name` 参数同时接受点号与下划线形式（例如 `action.build` / `action_build`）。
 
+此外 MCP 提供资源与 prompt，便于 agent 直接获取上下文：
+
+| 资源 URI | 内容 |
+| --- | --- |
+| `minductor://guide` | 使用指南（搜索流程、坐标、op、事件、渲染、mlog、schematic、profile 等） |
+| `minductor://tools` | 当前 profile/include/exclude 允许的工具索引 |
+| `minductor://state` | 实时 `game.get_state` 快照 |
+| `minductor://events` | 最近 50 条事件（心跳/游标） |
+| prompt `mindustry_task` | 接收 `goal` 参数，生成搜索优先的任务提示 |
+
 ## 工具命名空间
 
 工具 canonical 名使用点号（`category.action`），分类与 profile 对应关系如下：
@@ -147,13 +160,14 @@ MCP 中 `api_*` 的 `name` 参数同时接受点号与下划线形式（例如 `
 | 分类 | 工具 | 说明 |
 | --- | --- | --- |
 | `session` | `session.ping` | daemon 存活/版本 |
-| `game` | `game.get_state`, `game.pause`, `game.resume`, `game.start_wave` | 游戏状态与基础控制 |
+| `game` | `game.get_state`, `game.pause`, `game.resume`, `game.start_wave`, `game.get_waves`, `game.get_rules` | 游戏状态、波次/出生组、规则与基础控制 |
 | `world` | `world.get_tile`, `world.query_area` | tile/区域快照 |
 | `entity` | `entity.list_units`, `entity.get_unit`, `entity.list_buildings`, `entity.get_building` | 单位/建筑实体 |
-| `content` | `content.list`, `content.get` | 方块/物品/液体/单位目录 |
+| `content` | `content.list`, `content.get`, `content.tech_tree` | 方块/物品/液体/单位目录与科技树 |
 | `action` | `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.stop`, `action.configure`, `action.withdraw`, `action.deposit`, `action.respawn`, `action.get`, `action.cancel`, `action.list` | 助手/建筑/经济操作队列 |
 | `military` | `military.attack`, `military.follow`, `military.command_units`, `military.set_stance` | 战斗、跟随与团队单位指挥 |
-| `logic` | `logic.list_processors`, `logic.get_processor`, `logic.set_code`, `logic.validate_mlog` | Mindustry Logic (mlog) 校验/加载/读取 |
+| `logic` | `logic.list_processors`, `logic.get_processor`, `logic.set_code`, `logic.validate_mlog`, `logic.list_memories`, `logic.read_memory`, `logic.write_memory` | Mindustry Logic (mlog) 处理器与 memory cell/bank |
+| `schematic` | `schematic.info`, `schematic.export`, `schematic.place` | `.msch` 解析、区域导出、队列/即时放置 |
 | `events` | `events.watch` | 事件批量拉取（支持游标与类型过滤） |
 | `view` | `view.render_map`, `view.get_frame` | 示意渲染；真实桌面帧当前返回 unsupported |
 | `debug` | `debug.give`, `debug.spawn_unit` | 调试/测试辅助（需服务端 `MINDUCTOR_ENABLE_DEBUG=1`） |
@@ -161,15 +175,15 @@ MCP 中 `api_*` 的 `name` 参数同时接受点号与下划线形式（例如 `
 Profile：
 
 - `core` = `session`, `game`, `events`
-- `builder` = core + `world`, `entity`, `content`, `action`, `view`
-- `commander` = core + `world`, `entity`, `content`, `action`, `military`, `view`
-- `logic` = core + `world`, `content`, `logic`, `schematic`（schematic 为后续预留）
+- `builder` = core + `world`, `entity`, `content`, `action`, `schematic`, `view`
+- `commander` = core + `world`, `entity`, `content`, `action`, `military`, `schematic`, `view`
+- `logic` = core + `world`, `content`, `logic`, `schematic`
 - `vision` = core + `world`, `view`
 - `full` = 除 `debug` 外的全部工具
 - `admin` = `full` + `debug`
 - 未指定 profile 时不过滤（全部工具）；未知 profile 返回 400。
 
-当前共 38 个工具；`debug` 类动作在 mod 侧默认关闭，只有启动服务器时设置 `MINDUCTOR_ENABLE_DEBUG=1` 才允许执行（工具仍可列出，调用返回 403 `debug_disabled`）。
+当前共 47 个工具；`debug` 类动作在 mod 侧默认关闭，只有启动服务器时设置 `MINDUCTOR_ENABLE_DEBUG=1` 才允许执行（工具仍可列出，调用返回 403 `debug_disabled`）。
 
 `include` / `exclude` 可匹配分类名、精确工具名或 `前缀.*`；过滤在 `/v1/tools` 与 `/v1/tools/call` 都会执行，拒绝返回 403 `tool_not_allowed`。
 
@@ -213,22 +227,23 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 | `MINDUCTOR_JAVA_HOME` / `MINDUCTOR_SERVER_JAR` / `MINDUCTOR_MOD_JAR` | 构建/启动脚本使用的工具链路径 |
 | `MINDUCTOR_MAP` / `MINDUCTOR_MODE` / `MINDUCTOR_PORT` / `MINDUCTOR_BIND` | `start-server.sh` 的服务器参数 |
 | `MINDUCTOR_GAME_PORT` | 可选 Mindustry 游戏端口（用于多实例/集成测试，如 6568） |
-| `MINDUCTOR_ENABLE_DEBUG` | 设为 `1` 启用 mod 侧 `debug.give`/`debug.spawn_unit`（默认关闭） |
+| `MINDUCTOR_ENABLE_DEBUG` | 设为 `1` 启用 mod 侧 `debug.give`/`debug.spawn_unit` 与 `schematic.place instant`（默认关闭） |
+| `MINDUCTOR_INSTALL_DIR` | `scripts/install.sh` 的二进制安装目录（默认 `~/.local/bin`） |
 | `MINDUCTOR_TOOLCHAIN_HOME` / `MINDUCTOR_INTEGRATION_DIR` | `scripts/integration.sh` 的工具链根目录 / 隔离运行目录（默认 `.minductor/integration`） |
 
 ## 当前状态与 Roadmap
 
 当前已完成：
 
-- Java 17 mod（真实 Mindustry v160.8 headless 验证）：HTTP 查询、动作队列（移动/建造/拆除/采矿/攻击/跟随/配置/存取/指挥/复活）、事件流、mlog 校验与加载、debug 动作与 discovery；
-- Rust daemon：38 个工具注册/搜索/profile/include/exclude、事件与流代理、示意渲染；
-- Rust CLI：daemon/status/doctor/api/state/view/mcp/up/down + **TUI 调试控制台**；
-- MCP stdio server：search/hybrid/direct 三种模式，JSON-RPC 2.0；
-- 脚本：bootstrap / start-server / stop-server / smoke / **integration（隔离端到端）**；
+- Java 17 mod（真实 Mindustry v160.8 headless 验证）：HTTP 查询、动作队列（移动/建造/拆除/采矿/攻击/跟随/配置/存取/指挥/复活/放置 schematic）、事件流、mlog 校验/加载、memory cell 读写、科技树/波次/规则查询、debug 动作与 discovery；
+- Rust daemon：**47 个工具**注册/搜索/profile/include/exclude、事件与流代理、示意渲染；
+- Rust CLI：daemon/status/doctor/api/state/view/mcp/up/down + **TUI 调试控制台（键盘 + 鼠标）**；
+- MCP stdio server：search/hybrid/direct 三种模式、JSON-RPC 2.0、资源（guide/tools/state/events）与 `mindustry_task` prompt；
+- 脚本：bootstrap / start-server / stop-server / smoke / **integration（隔离端到端）** / install（release 安装）；
 - 渲染：确定性 PNG/SVG/ASCII 与单元测试；
-- 测试：Rust 单元测试 + `scripts/integration.sh` 真实游戏端到端（含写动作、mlog、debug、MCP、TUI PTY）。
+- 测试：Rust 单元测试 + `scripts/integration.sh` 真实游戏端到端 18 项（写动作、mlog、memory、schematic、debug、MCP resources/prompts、TUI PTY）。
 
-后续方向：schematic 蓝图解析/差异对比、桌面 mod 真实帧、Streamable HTTP 传输、多游戏会话路由、更多逻辑控制/编排器与剧情/科技树查询工具。
+后续方向：桌面 mod 真实帧捕获、状态增量流/daemon 事件 hub、Streamable HTTP 传输、多游戏会话路由、`repair`/possession/工厂队列等更细动作、蓝图差异对比与动作编排器。
 
 ## 开发与测试
 
@@ -245,6 +260,6 @@ scripts/stop-server.sh
 scripts/integration.sh       # 隔离端口(47630/6568) + 独立 server/daemon 完整端到端
 ```
 
-也可以使用 `just`：`just bootstrap` / `just build` / `just test` / `just start` / `just stop` / `just smoke` / `just integration` / `just env` / `just clean-dev`。
+也可以使用 `just`：`just bootstrap` / `just build` / `just test` / `just start` / `just stop` / `just smoke` / `just integration` / `just install` / `just env` / `just clean-dev`。
 
 仓库中 `mod/` 为游戏内桥接层，通常不需要修改；所有 daemon/CLI/MCP 行为以 `mod/src/minductor/GameBridge.java` 与 `BridgeServer.java` 的端点与字段为准。

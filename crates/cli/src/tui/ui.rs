@@ -1,8 +1,8 @@
 //! Ratatui drawing for the Minductor TUI.
 
 use crate::tui::core::{
-    build_lookups, compute_cell, filter_tools, help_lines, prefill_tool_args, truncate_chars, App,
-    Overlay, PalettePhase, Tab, TextInput, Tone,
+    build_lookups, compute_cell, compute_layout, filter_tools, help_lines, prefill_tool_args,
+    tab_label, truncate_chars, App, Overlay, PalettePhase, Tab, TextInput, Tone,
 };
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -23,26 +23,11 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let chunks = Layout::vertical([
-        Constraint::Length(4),
-        Constraint::Min(3),
-        Constraint::Length(3),
-    ])
-    .split(area);
-    draw_header(frame, chunks[0], app);
-    let main = chunks[1];
-    let (map_area, side_area) = if main.width >= 100 {
-        let h = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
-            .split(main);
-        (h[0], h[1])
-    } else {
-        let v =
-            Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(main);
-        (v[0], v[1])
-    };
-    draw_map(frame, map_area, app);
-    draw_sidebar(frame, side_area, app);
-    draw_footer(frame, chunks[2], app);
+    let layout = compute_layout(area);
+    draw_header(frame, layout.header, app);
+    draw_map(frame, layout.map_area, app);
+    draw_sidebar(frame, layout.side_area, app);
+    draw_footer(frame, layout.footer, app);
     if app.overlay.is_some() {
         draw_overlay(frame, area, app);
     }
@@ -478,7 +463,7 @@ fn tab_line(selected: Tab) -> Line<'static> {
         if i > 0 {
             spans.push(Span::styled("│", Style::default().fg(PANEL_BORDER)));
         }
-        let text = format!("{} {}", i + 1, tab.title());
+        let text = tab_label(i, *tab);
         if *tab == selected {
             spans.push(Span::styled(
                 text,
@@ -494,13 +479,31 @@ fn tab_line(selected: Tab) -> Line<'static> {
     Line::from(spans)
 }
 
+fn wrap_text_line(line: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![String::new()];
+    }
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    let chars: Vec<char> = line.chars().collect();
+    chars
+        .chunks(width)
+        .map(|chunk| chunk.iter().collect::<String>())
+        .collect()
+}
+
 fn draw_details(frame: &mut Frame, area: Rect, app: &App) {
-    let lines: Vec<Line> = app
-        .details_lines()
-        .into_iter()
-        .map(|l| Line::from(Span::raw(l)))
-        .collect();
-    let p = Paragraph::new(lines).scroll((app.details_scroll, 0));
+    let width = (area.width as usize).max(1);
+    let mut lines: Vec<Line> = Vec::new();
+    for raw in app.details_lines() {
+        for piece in wrap_text_line(&raw, width) {
+            lines.push(Line::from(Span::raw(piece)));
+        }
+    }
+    let max_scroll = lines.len().saturating_sub(area.height as usize);
+    let scroll = (app.details_scroll as usize).min(max_scroll) as u16;
+    let p = Paragraph::new(lines).scroll((scroll, 0));
     frame.render_widget(p, area);
 }
 
@@ -514,13 +517,41 @@ fn draw_actions(frame: &mut Frame, area: Rect, app: &App) {
         frame.render_widget(p, area);
         return;
     }
-    let height = area.height as usize;
-    let selected = app.action_selected.min(app.actions.len() - 1);
-    let start = if selected >= height {
+    let (header_area, list_area) = if area.height >= 2 {
+        let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+        (Some(chunks[0]), chunks[1])
+    } else {
+        (None, area)
+    };
+    let height = list_area.height as usize;
+    let total = app.actions.len();
+    let selected = app.action_selected.min(total - 1);
+    let start = if height > 0 && selected >= height {
         selected + 1 - height
     } else {
         0
     };
+    let end = (start + height).min(total);
+    if let Some(header) = header_area {
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" ops {}/{}", selected + 1, total),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if total > height && height > 0 {
+                    format!("  visible {}-{}/{}", start + 1, end, total)
+                } else {
+                    format!("  total {}", total)
+                },
+                Style::default().fg(MUTED),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), header);
+    }
+    if height == 0 || list_area.width == 0 {
+        return;
+    }
     let mut lines: Vec<Line> = Vec::new();
     for (i, op) in app.actions.iter().enumerate().skip(start).take(height) {
         let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
@@ -566,7 +597,7 @@ fn draw_actions(frame: &mut Frame, area: Rect, app: &App) {
         }
         lines.push(line);
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(Paragraph::new(lines), list_area);
 }
 
 fn draw_events(frame: &mut Frame, area: Rect, app: &App) {
@@ -577,38 +608,47 @@ fn draw_events(frame: &mut Frame, area: Rect, app: &App) {
         crate::tui::core::StreamStatus::Reconnecting(_) => ERR_COLOR,
     };
     let filtered = app.filtered_events();
+    let content = rows[1];
+    let height = content.height as usize;
+    let total = filtered.len();
+    let max_scroll = total.saturating_sub(height);
+    let scroll = app.events_scroll.min(max_scroll);
+    let (start, end) = if total == 0 || height == 0 {
+        (0, 0)
+    } else {
+        let start = total.saturating_sub(height + scroll);
+        (start, (start + height).min(total))
+    };
+    let position = if total == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{}-{}/{}", start + 1, end, total)
+    };
     let mut header_spans = vec![
         Span::styled(" stream:", Style::default().fg(MUTED)),
         Span::styled(app.stream_status.label(), Style::default().fg(status_color)),
-        Span::raw("  "),
+        Span::styled(" filter:", Style::default().fg(MUTED)),
         Span::styled(
-            format!(
-                "filter:{}",
-                if app.event_filter.is_empty() {
-                    "(all)".to_string()
-                } else {
-                    app.event_filter.clone()
-                }
-            ),
+            if app.event_filter.is_empty() {
+                "(all)".to_string()
+            } else {
+                app.event_filter.clone()
+            },
             Style::default().fg(if app.event_filter.is_empty() {
                 MUTED
             } else {
                 WARN_COLOR
             }),
         ),
-        Span::styled(
-            format!("  shown:{}/{}", filtered.len(), app.events.len()),
-            Style::default().fg(MUTED),
-        ),
+        Span::styled(format!("  {position}"), Style::default().fg(MUTED)),
     ];
     if app.events_scroll > 0 {
         header_spans.push(Span::styled(
-            format!("  ▲{}", app.events_scroll),
+            format!(" ▲{}", app.events_scroll),
             Style::default().fg(WARN_COLOR),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(header_spans)), rows[0]);
-    let content = rows[1];
     if content.height == 0 {
         return;
     }
@@ -623,12 +663,6 @@ fn draw_events(frame: &mut Frame, area: Rect, app: &App) {
         frame.render_widget(p, content);
         return;
     }
-    let height = content.height as usize;
-    let total = filtered.len();
-    let max_scroll = total.saturating_sub(height);
-    let scroll = app.events_scroll.min(max_scroll);
-    let start = total.saturating_sub(height + scroll);
-    let end = (start + height).min(total);
     let mut lines: Vec<Line> = Vec::new();
     for ev in &filtered[start..end] {
         lines.push(Line::from(vec![

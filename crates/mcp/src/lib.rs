@@ -52,6 +52,45 @@ const HOT_TOOLS: &[&str] = &[
     "view.render_map",
 ];
 
+const GUIDE: &str = r#"# Minductor usage guide
+
+Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 40+ tools.
+
+## How to call tools
+
+Search first, then inspect, then invoke:
+
+1. `api_search` with keywords (for example `build conveyor`, `attack unit`, `tech tree`, `schematic`) returns candidate tools.
+2. `api_describe` with the canonical dotted name returns the full input schema and examples.
+3. `api_invoke` with `{"name": "<canonical name>", "args": { ... }}` executes the tool.
+   In direct/hybrid mode some hot tools are exposed directly with underscores (`game_get_state`, `action_build`, ...).
+
+The canonical tool name is `<category>.<action>` (for example `world.query_area`, `action.build`, `military.attack`, `logic.set_code`, `schematic.place`). `api_*` accepts dotted or underscored names.
+
+## Coordinates and core concepts
+
+- All coordinates are in **tiles** (1 tile = 8 world pixels). Tile queries use integer tile coordinates; units and `move_to` use float tile coordinates. The world size comes from `game.get_state` (`map.width` x `map.height`).
+- The agent controls an **assistant unit** spawned at the team core. `assistant` actions move/mine/build/attack/follow it.
+- Write actions are **asynchronous operations**: `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.attack`, `action.follow`, `action.schematic_place`, etc. return `{opId, kind, status, progress, data}`. Poll with `action.get` (`{"opId": "op-1"}`) or watch `op.*` events; cancel with `action.cancel`.
+- Typical loop: `game.get_state` -> `world.query_area` around the assistant/core -> choose an action -> poll `action.get` until `done`/`failed` -> verify with `world.get_tile` / `game.get_state` or `view.render_map`.
+- `action.get` / `action.cancel` accept `opId` or `op_id`.
+- Events: `events.watch` takes `{since?, types?, timeoutMs?, max?}`; `since=-1` means only new events, `since=0` replays the ring buffer. Event types include `world.load`, `wave.start`, `block.built`, `block.broken`, `unit.spawn`, `unit.destroy`, `op.created`, `op.progress`, `op.done`, `op.failed`, `op.cancelled`.
+- Rendering: `view.render_map` returns a PNG image (inline image content) or ASCII/SVG schematic; defaults to a 40x30 viewport centered on the assistant/core. Use `format: "ascii"` for a token-light map or `png` for visual inspection. `view.get_frame` is unsupported on headless servers (desktop framebuffer capture is future work).
+- mlog: `logic.validate_mlog` checks code; `logic.list_processors` / `logic.get_processor` / `logic.set_code` inspect and program logic processor buildings.
+- Schematics: `schematic.export` turns an area into base64 `.msch`; `schematic.info` decodes it; `schematic.place` places it (top-left x,y; default queues BuildPlans for the assistant, `instant: true` requires the server to be started with `MINDUCTOR_ENABLE_DEBUG=1`).
+- Economy: `action.withdraw` / `action.deposit` transfer items between a building (default team core) and the assistant; `action.configure` sets sorter/switch configs.
+- Military: `military.attack` targets a unit/building/position; `military.follow` follows a unit; `military.command_units` commands team units (move/stop/repair/rebuild/mine/assist); `military.set_stance` sets stance.
+- Debug tools (`debug.give`, `debug.spawn_unit`, instant schematic placement) are disabled by default and require the headless server to have `MINDUCTOR_ENABLE_DEBUG=1`; otherwise they return 403 `debug_disabled`.
+
+## Profiles and modes
+
+MCP launch arguments pick a profile (`--profile core|builder|commander|logic|vision|full|admin`), optional `--include/--exclude` and exposure mode (`--mode search|hybrid|direct`). Only tools allowed by the profile are visible/callable. `admin` adds `debug.*`; `commander` adds `military.*`; `logic` adds `logic.*`; `builder`/`commander` include `schematic.*`; `full`/`admin` include everything except/all including debug.
+
+## TUI (for humans)
+
+`minductor tui` starts an interactive terminal debug console (map, inspector, action/event/tool panels, tool search, quick actions). Press `?` inside the TUI for keybindings.
+"#;
+
 struct Server {
     opts: McpOptions,
     include: Vec<String>,
@@ -228,6 +267,83 @@ impl Server {
         }
     }
 
+    fn resource_list() -> Value {
+        json!({
+            "resources": [
+                {
+                    "uri": "minductor://guide",
+                    "name": "Minductor usage guide",
+                    "description": "How to search, describe and invoke Minductor tools; coordinates, operations, events, rendering and profiles.",
+                    "mimeType": "text/markdown"
+                },
+                {
+                    "uri": "minductor://tools",
+                    "name": "Allowed tool catalog",
+                    "description": "Tools allowed by this MCP server's profile/include/exclude filters (compact index).",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "minductor://state",
+                    "name": "Live game state",
+                    "description": "Current game state snapshot via game.get_state (requires the tool to be allowed by the profile).",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "minductor://events",
+                    "name": "Recent events",
+                    "description": "Recent events from the mod event ring buffer via events.watch (requires the tool to be allowed).",
+                    "mimeType": "application/json"
+                }
+            ]
+        })
+    }
+
+    fn tools_resource(&self) -> Value {
+        let tools: Vec<Value> = self
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "mcpName": mcp_name(&t.name),
+                    "category": t.category,
+                    "risk": t.risk,
+                    "summary": t.summary,
+                    "exposed": self.exposed.values().any(|v| v == &t.name),
+                })
+            })
+            .collect();
+        json!({
+            "profile": self.opts.profile,
+            "mode": self.mode,
+            "count": tools.len(),
+            "tools": tools,
+        })
+    }
+
+    async fn read_live_tool(&self, name: &str, args: Value) -> Result<String, String> {
+        let req = ToolCallRequest {
+            name: name.to_string(),
+            args,
+            profile: Some(self.opts.profile.clone()),
+            include: Some(self.include.clone()),
+            exclude: Some(self.exclude.clone()),
+        };
+        let result = self
+            .daemon
+            .tool_call(&req)
+            .await
+            .map_err(|e| client_error_text(&e))?;
+        let mut text = result.text;
+        if !result.data.is_null() && result.data != json!({}) {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&serde_json::to_string(&result.data).unwrap_or_default());
+        }
+        Ok(text)
+    }
+
     async fn tool_search(&self, args: &Value) -> Result<Value, String> {
         let query = args
             .get("query")
@@ -399,7 +515,7 @@ async fn handle_message(server: &Server, msg: &Value) -> Option<Value> {
                         "prompts": {"listChanged": false}
                     },
                     "serverInfo": {"name": server.opts.name, "version": "0.1.0"},
-                    "instructions": "Minductor exposes Mindustry control tools. Search first with api_search, inspect a tool with api_describe, then execute with api_invoke (or call directly exposed tools). Profiles and mode are fixed by server launch arguments."
+                    "instructions": "Minductor exposes Mindustry control tools. Search first with api_search, inspect a tool with api_describe, then execute with api_invoke (or call directly exposed tools). Profiles and mode are fixed by server launch arguments. Read resource minductor://guide for the full usage guide, minductor://state for live state, minductor://events for recent events and minductor://tools for the allowed tool index."
                 }),
             ))
         }
@@ -419,8 +535,82 @@ async fn handle_message(server: &Server, msg: &Value) -> Option<Value> {
                 Err(text) => Some(rpc_result(id, text_result(text, true))),
             }
         }
-        "resources/list" => Some(rpc_result(id, json!({"resources": []}))),
-        "prompts/list" => Some(rpc_result(id, json!({"prompts": []}))),
+        "resources/list" => Some(rpc_result(id, Server::resource_list())),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            match uri {
+                "minductor://guide" => Some(rpc_result(
+                    id,
+                    json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": GUIDE}]}),
+                )),
+                "minductor://tools" => Some(rpc_result(
+                    id,
+                    json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&server.tools_resource()).unwrap_or_default()}]}),
+                )),
+                "minductor://state" => {
+                    match server.read_live_tool("game.get_state", json!({})).await {
+                        Ok(text) => Some(rpc_result(
+                            id,
+                            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}),
+                        )),
+                        Err(err) => Some(rpc_error(id, -32603, &err)),
+                    }
+                }
+                "minductor://events" => match server
+                    .read_live_tool(
+                        "events.watch",
+                        json!({"since": 0, "timeoutMs": 0, "max": 50}),
+                    )
+                    .await
+                {
+                    Ok(text) => Some(rpc_result(
+                        id,
+                        json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}),
+                    )),
+                    Err(err) => Some(rpc_error(id, -32603, &err)),
+                },
+                other => Some(rpc_error(id, -32602, &format!("Unknown resource: {other}"))),
+            }
+        }
+        "prompts/list" => Some(rpc_result(
+            id,
+            json!({
+                "prompts": [{
+                    "name": "mindustry_task",
+                    "description": "Plan and execute a Mindustry task using Minductor tools",
+                    "arguments": [{
+                        "name": "goal",
+                        "description": "The in-game goal or question to accomplish",
+                        "required": true
+                    }]
+                }]
+            }),
+        )),
+        "prompts/get" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if name != "mindustry_task" {
+                return Some(rpc_error(id, -32602, &format!("Unknown prompt: {name}")));
+            }
+            let goal = params
+                .get("arguments")
+                .and_then(|v| v.get("goal"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Inspect the current Mindustry game state and summarize the situation.");
+            let text = format!(
+                "You are operating Mindustry through Minductor (profile: {}, mode: {}).\nGoal: {goal}\n\nWorkflow: read minductor://guide if needed; call game.get_state and query relevant areas; discover tools with api_search and inspect schemas with api_describe; execute actions with api_invoke (or direct tools) and poll action.get/events.watch until operations finish; verify the result with world.get_tile / game.get_state / view.render_map. Do not claim a building/order succeeded without verifying it. Avoid destructive or debug actions unless required and permitted.",
+                server.opts.profile, server.mode
+            );
+            Some(rpc_result(
+                id,
+                json!({
+                    "description": "Mindustry task prompt with search-first Minductor workflow",
+                    "messages": [{
+                        "role": "user",
+                        "content": {"type": "text", "text": text}
+                    }]
+                }),
+            ))
+        }
         other => Some(rpc_error(id, -32601, &format!("Method not found: {other}"))),
     }
 }

@@ -139,6 +139,70 @@ public final class BridgeServer {
             exchange.sendJson(200, bridge.buildingJsonById(id));
             return;
         }
+        if (path.equals("/v1/schematics/info")) {
+            requireMethod(method, "POST");
+            Jval body = parseBody(request);
+            String base64 = requiredBodyString(body, "base64");
+            boolean includeTiles = body.has("includeTiles") && body.get("includeTiles") != null
+                    && !body.get("includeTiles").isNull() && body.get("includeTiles").asBool();
+            exchange.sendJson(200, bridge.schematicInfo(base64, includeTiles));
+            return;
+        }
+        if (path.equals("/v1/schematics/export")) {
+            requireMethod(method, "POST");
+            Jval body = parseBody(request);
+            int x = requiredBodyInt(body, "x");
+            int y = requiredBodyInt(body, "y");
+            int w = requiredBodyInt(body, "w");
+            int h = requiredBodyInt(body, "h");
+            String name = body.has("name") && body.get("name") != null && !body.get("name").isNull()
+                    ? body.getString("name", "") : "";
+            String description = body.has("description") && body.get("description") != null
+                    && !body.get("description").isNull() ? body.getString("description", "") : "";
+            exchange.sendJson(200, bridge.schematicExport(x, y, w, h, name, description));
+            return;
+        }
+        if (path.equals("/v1/tech")) {
+            requireMethod(method, "GET");
+            String query = request.param("query", "");
+            int limit = request.paramInt("limit", 100);
+            int offset = request.paramInt("offset", 0);
+            exchange.sendJson(200, bridge.techTreeJson(query, limit, offset));
+            return;
+        }
+        if (path.equals("/v1/waves")) {
+            requireMethod(method, "GET");
+            exchange.sendJson(200, bridge.wavesJson());
+            return;
+        }
+        if (path.equals("/v1/rules")) {
+            requireMethod(method, "GET");
+            exchange.sendJson(200, bridge.rulesJson());
+            return;
+        }
+        if (path.equals("/v1/logic/memories")) {
+            requireMethod(method, "GET");
+            exchange.sendJson(200, bridge.logicMemoriesJson());
+            return;
+        }
+        if (path.startsWith("/v1/logic/memories/")) {
+            String rest = path.substring("/v1/logic/memories/".length());
+            if (rest.endsWith("/write")) {
+                requireMethod(method, "POST");
+                int id = parseId(rest.substring(0, rest.length() - "/write".length()), "memory");
+                Jval body = parseBody(request);
+                int index = requiredBodyInt(body, "index");
+                Jval value = body.get("value");
+                if (value == null || !value.isNumber()) {
+                    throw new ApiException(400, "bad_request", "Missing numeric field: value");
+                }
+                exchange.sendJson(200, bridge.logicWriteMemory(id, index, value.asDouble()));
+                return;
+            }
+            requireMethod(method, "GET");
+            exchange.sendJson(200, bridge.logicMemoryJson(parseId(rest, "memory")));
+            return;
+        }
         if (path.equals("/v1/logic/processors")) {
             requireMethod(method, "GET");
             exchange.sendJson(200, bridge.logicProcessorsJson());
@@ -255,6 +319,22 @@ public final class BridgeServer {
         } catch (IllegalArgumentException ignored) {
             return raw;
         }
+    }
+
+    private static String requiredBodyString(Jval body, String field) throws ApiException {
+        Jval value = body.get(field);
+        if (value == null || value.isNull()) {
+            throw new ApiException(400, "bad_request", "Missing field: " + field);
+        }
+        return value.asString();
+    }
+
+    private static int requiredBodyInt(Jval body, String field) throws ApiException {
+        Jval value = body.get(field);
+        if (value == null || !value.isNumber()) {
+            throw new ApiException(400, "bad_request", "Missing numeric field: " + field);
+        }
+        return value.asInt();
     }
 
     private static Jval parseBody(HttpRequest request) throws ApiException {

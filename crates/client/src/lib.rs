@@ -302,6 +302,75 @@ impl ModClient {
         )
         .await
     }
+    pub async fn logic_memories(&self) -> Result<Value, ClientError> {
+        self.get("/v1/logic/memories", &[]).await
+    }
+    pub async fn logic_memory(&self, id: i64) -> Result<Value, ClientError> {
+        self.get(&format!("/v1/logic/memories/{id}"), &[]).await
+    }
+    pub async fn logic_write_memory(
+        &self,
+        id: i64,
+        index: i64,
+        value: f64,
+    ) -> Result<Value, ClientError> {
+        self.post(
+            &format!("/v1/logic/memories/{id}/write"),
+            Some(&json!({"index": index, "value": value})),
+        )
+        .await
+    }
+    pub async fn schematic_info(
+        &self,
+        base64: &str,
+        include_tiles: bool,
+    ) -> Result<Value, ClientError> {
+        self.post(
+            "/v1/schematics/info",
+            Some(&json!({"base64": base64, "includeTiles": include_tiles})),
+        )
+        .await
+    }
+    pub async fn schematic_export(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        name: &str,
+        description: &str,
+    ) -> Result<Value, ClientError> {
+        self.post(
+            "/v1/schematics/export",
+            Some(&json!({
+                "x": x, "y": y, "w": w, "h": h,
+                "name": name, "description": description
+            })),
+        )
+        .await
+    }
+    pub async fn tech_tree(
+        &self,
+        query: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Value, ClientError> {
+        self.get(
+            "/v1/tech",
+            &[
+                ("query", query.to_string()),
+                ("limit", limit.to_string()),
+                ("offset", offset.to_string()),
+            ],
+        )
+        .await
+    }
+    pub async fn waves(&self) -> Result<Value, ClientError> {
+        self.get("/v1/waves", &[]).await
+    }
+    pub async fn rules(&self) -> Result<Value, ClientError> {
+        self.get("/v1/rules", &[]).await
+    }
     pub async fn events(
         &self,
         since: i64,

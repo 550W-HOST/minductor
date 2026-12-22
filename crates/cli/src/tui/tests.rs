@@ -578,3 +578,193 @@ fn test_tool_done_output_and_refresh_apply() {
     assert!(msg.contains("mod not connected"));
     assert!(msg.contains("scripts/start-server.sh"));
 }
+
+#[test]
+fn test_mouse_click_selects_map_tile_and_sidebar_tab() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::layout::Rect;
+
+    let mut app = test_app();
+    let area = Rect::new(0, 0, 120, 34);
+    let layout = compute_layout(area);
+    let cells = map_cells_rect(&layout, &app.view);
+    assert!(
+        cells.width >= 12 && cells.height >= 8,
+        "map cells should cover viewport"
+    );
+
+    // Click at viewport offset (+2, +3) -> tile (110+2, 70+3).
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: cells.x + 2,
+        row: cells.y + 3,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = app.handle_mouse(click, area);
+    assert_eq!(app.cursor, (112, 73));
+    assert!(app.cursor_initialized);
+
+    // Click in blank space of the map panel beyond the rendered viewport is ignored.
+    let blank_x = cells.x + cells.width + 2;
+    assert!(blank_x < layout.map_area.x + layout.map_area.width);
+    let before = app.cursor;
+    let blank_click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: blank_x,
+        row: cells.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = app.handle_mouse(blank_click, area);
+    assert_eq!(app.cursor, before);
+
+    // Click each sidebar tab at its rendered column.
+    let tabs = layout.sidebar_tabs_row;
+    assert!(tabs.height >= 1);
+    for (i, tab) in Tab::ALL.iter().enumerate() {
+        let width = tab_label(i, *tab).chars().count() as u16;
+        let x = if i == 0 {
+            tabs.x
+        } else {
+            let prev: u16 = (0..i)
+                .map(|j| tab_label(j, Tab::ALL[j]).chars().count() as u16 + 1)
+                .sum();
+            tabs.x + prev
+        };
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x + width.saturating_sub(1),
+            row: tabs.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.selected_tab = Tab::Help;
+        let _ = app.handle_mouse(click, area);
+        assert_eq!(app.selected_tab, *tab, "click on tab {tab:?} failed");
+        assert_eq!(tab_at(&layout, x, tabs.y), Some(*tab));
+    }
+
+    // A click outside the tab row (content area) does not switch tabs.
+    app.selected_tab = Tab::Details;
+    let content_click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tabs.x + 1,
+        row: tabs.y + 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = app.handle_mouse(content_click, area);
+    assert_eq!(app.selected_tab, Tab::Details);
+}
+
+#[test]
+fn test_mouse_wheel_zooms_map_and_scrolls_sidebar_and_overlays() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::layout::Rect;
+
+    let mut app = test_app();
+    let area = Rect::new(0, 0, 120, 34);
+    let layout = compute_layout(area);
+    let map_x = layout.map_area.x + 3;
+    let map_y = layout.map_area.y + 3;
+
+    // Wheel up on map zooms in (viewport gets smaller), wheel down zooms out back.
+    let w0 = app.view.w;
+    let h0 = app.view.h;
+    let up = MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: map_x,
+        row: map_y,
+        modifiers: KeyModifiers::NONE,
+    };
+    let out = app.handle_mouse(up, area);
+    assert!(out.refresh);
+    assert!(app.view.w < w0 && app.view.h < h0);
+    let z1 = app.view.w;
+    let down = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: map_x,
+        row: map_y,
+        modifiers: KeyModifiers::NONE,
+    };
+    let out = app.handle_mouse(down, area);
+    assert!(out.refresh);
+    assert!(app.view.w > z1);
+    assert_eq!(app.view.w, w0);
+    assert!(app.view.h >= h0);
+
+    // Wheel on sidebar scrolls/selects for the active tab.
+    let sx = layout.side_area.x + 4;
+    let sy = layout.side_area.y + 5;
+    app.selected_tab = Tab::Actions;
+    app.action_selected = 0;
+    let wheel_down = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: sx,
+        row: sy,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = app.handle_mouse(wheel_down, area);
+    assert_eq!(app.action_selected, 1);
+    let wheel_up = MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: sx,
+        row: sy,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = app.handle_mouse(wheel_up, area);
+    assert_eq!(app.action_selected, 0);
+
+    app.selected_tab = Tab::Events;
+    app.events_scroll = 0;
+    let _ = app.handle_mouse(wheel_up, area);
+    assert_eq!(app.events_scroll, 1);
+    let _ = app.handle_mouse(wheel_down, area);
+    assert_eq!(app.events_scroll, 0);
+
+    app.selected_tab = Tab::Details;
+    app.details_scroll = 0;
+    let _ = app.handle_mouse(wheel_down, area);
+    assert_eq!(app.details_scroll, 1);
+    let _ = app.handle_mouse(wheel_up, area);
+    assert_eq!(app.details_scroll, 0);
+
+    // Overlay wheel scrolls the overlay, left click does not change map selection.
+    app.overlay = Some(Overlay::Help { scroll: 0 });
+    let before_cursor = app.cursor;
+    let _ = app.handle_mouse(wheel_down, area);
+    match &app.overlay {
+        Some(Overlay::Help { scroll }) => assert_eq!(*scroll, 1),
+        _ => panic!("help overlay expected"),
+    }
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: map_x,
+        row: map_y,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = app.handle_mouse(click, area);
+    assert_eq!(app.cursor, before_cursor);
+    assert!(matches!(app.overlay, Some(Overlay::Help { .. })));
+}
+
+#[test]
+fn test_actions_events_counts_and_mouse_help() {
+    let mut app = test_app();
+    app.selected_tab = Tab::Actions;
+    let text = render_text(&app, 120, 34);
+    assert!(
+        text.contains("ops 1/2"),
+        "actions position/total missing: {text}"
+    );
+
+    app.selected_tab = Tab::Events;
+    let text = render_text(&app, 120, 34);
+    assert!(
+        text.contains("1-2/2"),
+        "events position/total missing: {text}"
+    );
+
+    let help = help_lines().join("\n");
+    assert!(help.contains("Mouse"));
+    assert!(help.contains("Left click map"));
+    assert!(help.contains("Wheel on map"));
+    assert!(help.contains("Click tabs"));
+}

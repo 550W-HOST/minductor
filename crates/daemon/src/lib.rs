@@ -603,6 +603,34 @@ fn build_registry() -> Vec<ToolSpec> {
             vec![json!({"code": "print \"hello\"\nend"})],
         ),
         spec(
+            "logic.list_memories", "logic", "List memory cells/banks",
+            "Lists memory cell/bank buildings with ids, coordinates, team and capacity.",
+            "read",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
+            "logic.read_memory", "logic", "Read memory values",
+            "Returns the numeric and object arrays of a memory cell/bank building.",
+            "read",
+            schema_object(json!({"id": prop("integer", "Memory building id")}), vec!["id"]),
+            vec![json!({"id": 240})],
+        ),
+        spec(
+            "logic.write_memory", "logic", "Write a memory cell",
+            "Writes a finite numeric value at a memory index (separate bank or memory cell building).",
+            "write",
+            schema_object(
+                json!({
+                    "id": prop("integer", "Memory building id"),
+                    "index": prop("integer", "Memory index (0..capacity-1)"),
+                    "value": prop("number", "Numeric value to store")
+                }),
+                vec!["id", "index", "value"],
+            ),
+            vec![json!({"id": 240, "index": 3, "value": 42})],
+        ),
+        spec(
             "debug.give", "debug", "Give items to core (debug)",
             "Debug action: adds items to the team core. Requires MINDUCTOR_ENABLE_DEBUG=1 on the server.",
             "admin",
@@ -630,6 +658,81 @@ fn build_registry() -> Vec<ToolSpec> {
                 vec![],
             ),
             vec![json!({"type": "dagger", "team": "crux", "x": 100, "y": 73})],
+        ),
+        spec(
+            "game.get_waves", "game", "Get wave configuration",
+            "Returns wave state and the current spawn groups (type, begin/end wave, spacing, max, unit amount, team, effect/payloads).",
+            "read",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
+            "game.get_rules", "game", "Get game rules snapshot",
+            "Returns rule flags and multipliers (infiniteResources, wave timer/spacing, unit caps/speeds, mode, teams, paused).",
+            "read",
+            schema_object(json!({}), vec![]),
+            vec![json!({})],
+        ),
+        spec(
+            "content.tech_tree", "content", "Query the tech tree",
+            "Lists tech tree nodes with content names, requirements, objectives, children, parent and unlock state.",
+            "read",
+            schema_object(
+                json!({
+                    "query": prop("string", "Substring filter on content/node name or localized name"),
+                    "limit": {"type": "integer", "default": 100},
+                    "offset": {"type": "integer", "default": 0}
+                }),
+                vec![],
+            ),
+            vec![json!({"query": "conveyor", "limit": 10})],
+        ),
+        spec(
+            "schematic.info", "schematic", "Decode schematic metadata",
+            "Parses a base64 Mindustry schematic and returns name, size, requirements, tags, power and optional tile list.",
+            "read",
+            schema_object(
+                json!({
+                    "base64": prop("string", "Base64 .msch schematic string"),
+                    "includeTiles": {"type": "boolean", "default": false}
+                }),
+                vec!["base64"],
+            ),
+            vec![json!({"base64": "<msch base64>", "includeTiles": true})],
+        ),
+        spec(
+            "schematic.export", "schematic", "Export area as a schematic",
+            "Exports buildings whose origin is inside the given tile area into a base64 Mindustry schematic.",
+            "read",
+            schema_object(
+                json!({
+                    "x": prop("integer", "Area left tile x"),
+                    "y": prop("integer", "Area top tile y"),
+                    "w": prop("integer", "Area width in tiles (1..160)"),
+                    "h": prop("integer", "Area height in tiles (1..160)"),
+                    "name": prop("string", "Optional schematic name tag"),
+                    "description": prop("string", "Optional description tag")
+                }),
+                vec!["x", "y", "w", "h"],
+            ),
+            vec![json!({"x": 109, "y": 71, "w": 8, "h": 6, "name": "demo"})],
+        ),
+        spec(
+            "schematic.place", "schematic", "Place a schematic",
+            "Places a base64 schematic with top-left corner at x,y. Default mode queues BuildPlans for the assistant; instant=true (requires debug enabled on the server) places immediately.",
+            "write",
+            schema_object(
+                json!({
+                    "base64": prop("string", "Base64 .msch schematic string"),
+                    "x": prop("integer", "Top-left tile x"),
+                    "y": prop("integer", "Top-left tile y"),
+                    "rotation": {"type": "integer", "default": 0, "description": "Clockwise rotations 0..3"},
+                    "instant": {"type": "boolean", "default": false, "description": "Requires MINDUCTOR_ENABLE_DEBUG=1"},
+                    "timeoutTicks": {"type": "integer", "default": 2400}
+                }),
+                vec!["base64", "x", "y"],
+            ),
+            vec![json!({"base64": "<msch base64>", "x": 109, "y": 71})],
         ),
         spec(
             "events.watch", "events", "Fetch event batch / window",
@@ -668,8 +771,16 @@ fn build_registry() -> Vec<ToolSpec> {
 // ---------------------------------------------------------------------------
 
 const CORE_CATEGORIES: &[&str] = &["session", "game", "events"];
-const BUILDER_EXTRA: &[&str] = &["world", "entity", "content", "action", "view"];
-const COMMANDER_EXTRA: &[&str] = &["world", "entity", "content", "action", "view", "military"];
+const BUILDER_EXTRA: &[&str] = &["world", "entity", "content", "action", "view", "schematic"];
+const COMMANDER_EXTRA: &[&str] = &[
+    "world",
+    "entity",
+    "content",
+    "action",
+    "view",
+    "military",
+    "schematic",
+];
 const LOGIC_EXTRA: &[&str] = &["world", "content", "logic", "schematic"];
 const VISION_EXTRA: &[&str] = &["world", "view"];
 const FULL_CATEGORIES: &[&str] = &[
@@ -1775,6 +1886,110 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let count = op.pointer("/data/count").and_then(|v| v.as_i64()).unwrap_or(0);
             let utype = op.pointer("/data/type").and_then(|v| v.as_str()).unwrap_or("?");
             Ok(ToolResult::new(format!("spawned {count} {utype} ({op_id})"), op))
+        }
+        "game.get_waves" => {
+            let modc = get_mod().await?;
+            let data = modc.waves().await?;
+            let wave = data.get("wave").and_then(|v| v.as_i64()).unwrap_or(0);
+            let spawns = data.get("spawns").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            Ok(ToolResult::new(format!("Wave {wave}, {spawns} spawn groups"), data))
+        }
+        "game.get_rules" => {
+            let modc = get_mod().await?;
+            let data = modc.rules().await?;
+            let mode = data.get("mode").and_then(|v| v.as_str()).unwrap_or("?");
+            let infinite = data.get("infiniteResources").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(ToolResult::new(format!("Rules: mode={mode} infiniteResources={infinite}"), data))
+        }
+        "content.tech_tree" => {
+            let query = arg_str(args, "query").unwrap_or_default();
+            let limit = arg_i64(args, "limit").unwrap_or(100);
+            let offset = arg_i64(args, "offset").unwrap_or(0);
+            let modc = get_mod().await?;
+            let data = modc.tech_tree(&query, limit, offset).await?;
+            let total = data.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+            let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(ToolResult::new(format!("Tech tree query '{query}': showing {count} of {total}"), data))
+        }
+        "schematic.info" => {
+            let base64 = req_str(args, "base64")?;
+            let include_tiles = arg_bool(args, "includeTiles")
+                .or_else(|| arg_bool(args, "include_tiles"))
+                .unwrap_or(false);
+            let modc = get_mod().await?;
+            let data = modc.schematic_info(&base64, include_tiles).await?;
+            let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let w = data.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+            let h = data.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+            let count = data.get("tileCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(ToolResult::new(format!("Schematic '{name}' {w}x{h}, {count} tiles"), data))
+        }
+        "schematic.export" => {
+            let x = req_i64(args, "x")?;
+            let y = req_i64(args, "y")?;
+            let w = req_i64(args, "w")?;
+            let h = req_i64(args, "h")?;
+            let name = arg_str(args, "name").unwrap_or_default();
+            let description = arg_str(args, "description").unwrap_or_default();
+            let modc = get_mod().await?;
+            let data = modc
+                .schematic_export(x as i32, y as i32, w as i32, h as i32, &name, &description)
+                .await?;
+            let count = data.get("tileCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            let b64 = data.get("base64").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(ToolResult::new(format!("Exported schematic: {count} tiles, base64 {} chars", b64.len()), data))
+        }
+        "schematic.place" => {
+            let base64 = req_str(args, "base64")?;
+            let x = req_i64(args, "x")?;
+            let y = req_i64(args, "y")?;
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("schematic_place"));
+            body.insert("base64".into(), json!(base64));
+            body.insert("x".into(), json!(x));
+            body.insert("y".into(), json!(y));
+            copy_arg(args, &mut body, "rotation", &[]);
+            copy_arg(args, &mut body, "instant", &[]);
+            copy_arg(args, &mut body, "timeoutTicks", &["timeout_ticks"]);
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            let count = op.pointer("/data/tileCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(ToolResult::new(format!("schematic.place ({count} tiles) queued as {op_id} (status {status})"), op))
+        }
+        "logic.list_memories" => {
+            let modc = get_mod().await?;
+            let data = modc.logic_memories().await?;
+            let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+            let total = data.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(ToolResult::new(format!("Memory buildings: {count} of {total}"), data))
+        }
+        "logic.read_memory" => {
+            let id = req_i64(args, "id")?;
+            let modc = get_mod().await?;
+            let data = modc.logic_memory(id).await?;
+            let capacity = data.get("capacity").and_then(|v| v.as_i64()).unwrap_or(0);
+            let numbers = data.get("numbers").and_then(|v| v.as_array());
+            let nonzero = numbers
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|v| v.as_f64().map(|f| f != 0.0).unwrap_or(false))
+                        .count()
+                })
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Memory #{id}: capacity={capacity}, {nonzero} non-zero index(es)"),
+                data,
+            ))
+        }
+        "logic.write_memory" => {
+            let id = req_i64(args, "id")?;
+            let index = req_i64(args, "index")?;
+            let value = req_f64(args, "value")?;
+            let modc = get_mod().await?;
+            let data = modc.logic_write_memory(id, index, value).await?;
+            Ok(ToolResult::new(format!("Memory #{id}[{index}] = {value}"), data))
         }
         "view.render_map" => render_map(args).await,
         "view.get_frame" => Err(ToolError::unsupported(

@@ -58,6 +58,7 @@ just start       # 启动 headless server
 just stop        # 停止 headless server
 just smoke       # 端到端冒烟（需要 server 已启动）
 just integration # 隔离端口的完整端到端（自动启停 server/daemon）
+just install     # 构建 release 并安装二进制到 ~/.local/bin（可用 MINDUCTOR_INSTALL_DIR 覆盖）
 just env         # 打印 source scripts/dev-env.sh
 just clean-dev   # 清理 .minductor/
 ```
@@ -84,4 +85,4 @@ just clean-dev   # 清理 .minductor/
 - 渲染/导出产物默认写入 `.minductor/artifacts/`。
 - 构建下载的临时文件放在目标目录旁边（如 `$MINDUCTOR_HOME/tmp/`），不使用 `/tmp`。
 - 任务交接与协作使用 Zeron 项目 `minductor` 中的项目会话（通过 `send_message` 发送交接说明），避免在 `/tmp` 留存交接文件。
-- 修改完成后至少执行：`cargo build --workspace`、`cargo test --workspace`，涉及 mod/工具/流式/TUI 时再执行 `scripts/integration.sh`（包含写动作、mlog、debug、MCP、TUI PTY 冒烟）。
+- 修改完成后至少执行：`cargo build --workspace`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`，涉及 mod/工具/流式/TUI 时再执行 `scripts/integration.sh`（包含 18 项端到端检查：写动作、mlog、memory、schematic、debug、MCP resources/prompts、TUI PTY 冒烟）。

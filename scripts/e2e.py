@@ -123,6 +123,8 @@ def main():
         fail("builder profile boundary incorrect")
     if "military.attack" not in commander or "military.attack" not in full:
         fail("commander/full profile missing military tools")
+    if "schematic.info" not in builder or "schematic.place" not in builder:
+        fail("builder profile missing schematic tools")
     if "logic.set_code" not in logic or "logic.set_code" not in full:
         fail("logic profile missing logic tools")
     if "debug.give" in full or "debug.give" not in admin:
@@ -181,6 +183,28 @@ def main():
     if st == 200:
         fail("invalid mlog set_code unexpectedly succeeded")
     ok("logic.list/get/set_code")
+
+    # 6b. memory cell tools
+    mem_pos = (cx - 7, cy)
+    op = ok_tool("action.build", {"block": "memory-cell", "x": mem_pos[0], "y": mem_pos[1], "rotation": 0, "timeoutTicks": 300})["data"]
+    res = poll_op(op)
+    if res.get("status") != "done":
+        fail(f"memory-cell build failed: {res}")
+    mems = ok_tool("logic.list_memories")["data"]
+    mem = next((m for m in mems.get("memories", []) if m.get("x") == mem_pos[0] and m.get("y") == mem_pos[1]), None)
+    if not mem:
+        fail(f"memory cell missing from list: {mems}")
+    mem_id = mem["id"]
+    st, res = tool("logic.write_memory", {"id": mem_id, "index": 3, "value": 42.5})
+    if st != 200:
+        fail(f"write memory failed: {st} {res}")
+    vals = ok_tool("logic.read_memory", {"id": mem_id})["data"]
+    if abs(float(vals["numbers"][3]) - 42.5) > 1e-9:
+        fail(f"memory readback mismatch: index3={vals['numbers'][3]}")
+    st, res = tool("logic.write_memory", {"id": mem_id, "index": 9999, "value": 1}, expect_ok=False)
+    if st == 200:
+        fail("out-of-range memory write unexpectedly succeeded")
+    ok("logic.list_memories + read/write_memory")
 
     # 7. configure sorter + verify area includes it
     st, res = tool("action.configure", {"x": sorter_pos[0], "y": sorter_pos[1], "config": "copper"})
@@ -278,6 +302,53 @@ def main():
         fail(f"respawn result unexpected: {resp}")
     ok("action.respawn")
 
+    # 10b. tech tree / waves / rules
+    tech = ok_tool("content.tech_tree", {"query": "conveyor", "limit": 5})["data"]
+    if tech.get("total", 0) < 1 or not tech.get("nodes"):
+        fail(f"tech tree query returned nothing: {tech}")
+    node = tech["nodes"][0]
+    if node.get("content") != "conveyor" or not isinstance(node.get("objectives"), list):
+        fail(f"tech tree node shape unexpected: {node}")
+    waves = ok_tool("game.get_waves")["data"]
+    if "wave" not in waves or not isinstance(waves.get("spawns"), list):
+        fail(f"waves shape unexpected: {waves}")
+    rules = ok_tool("game.get_rules")["data"]
+    if "infiniteResources" not in rules or "mode" not in rules:
+        fail(f"rules shape unexpected: {rules}")
+    ok("content.tech_tree + game.get_waves + game.get_rules")
+
+    # 10c. schematic export/info/place (single sorter roundtrip)
+    st, exp = tool("schematic.export", {"x": sorter_pos[0], "y": sorter_pos[1], "w": 1, "h": 1, "name": "e2e-sorter", "description": "roundtrip"})
+    if st != 200 or not exp.get("data", {}).get("base64"):
+        fail(f"schematic.export failed: {st} {exp}")
+    b64 = exp["data"]["base64"]
+    if exp["data"].get("tileCount") != 1:
+        fail(f"schematic.export expected 1 tile: {exp['data']}")
+    info = ok_tool("schematic.info", {"base64": b64, "includeTiles": True})["data"]
+    if info.get("tileCount") != 1 or info.get("tiles", [{}])[0].get("block") != "sorter":
+        fail(f"schematic.info mismatch: {info}")
+    if info["tiles"][0].get("config") != "lead":
+        fail(f"schematic.info did not preserve config: {info['tiles']}")
+    st, err = tool("schematic.info", {"base64": "!!!not-base64!!!"}, expect_ok=False)
+    if st == 200:
+        fail("invalid schematic base64 accepted")
+    st, op = tool("action.deconstruct", {"x": sorter_pos[0], "y": sorter_pos[1], "timeoutTicks": 300})
+    if st != 200:
+        fail(f"deconstruct sorter before schematic place failed: {st} {op}")
+    res = poll_op(op["data"])
+    if res.get("status") != "done":
+        fail(f"deconstruct sorter failed: {res}")
+    st, res = tool("schematic.place", {"base64": b64, "x": sorter_pos[0], "y": sorter_pos[1], "timeoutTicks": 600})
+    if st != 200:
+        fail(f"schematic.place failed: {st} {res}")
+    placed = poll_op(res["data"])
+    if placed.get("status") != "done":
+        fail(f"schematic.place op failed: {placed}")
+    tile = ok_tool("world.get_tile", {"x": sorter_pos[0], "y": sorter_pos[1]})["data"]
+    if tile.get("block") != "sorter" or tile.get("building", {}).get("config") != "lead":
+        fail(f"schematic roundtrip tile mismatch: {tile}")
+    ok("schematic.export/info/place roundtrip")
+
     # 11. view.render_map png/svg/ascii
     st, res = tool("view.render_map", {"x": cx - 8, "y": cy - 6, "w": 24, "h": 16, "format": "png"})
     if st != 200:
@@ -331,6 +402,12 @@ def main():
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "api_search", "arguments": {"query": "mlog"}}},
         {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "api_invoke", "arguments": {"name": "logic.validate_mlog", "args": {"code": "print \"hi\"\nend"}}}},
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "game_get_state", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 6, "method": "resources/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "minductor://guide"}},
+        {"jsonrpc": "2.0", "id": 8, "method": "resources/read", "params": {"uri": "minductor://state"}},
+        {"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": "minductor://tools"}},
+        {"jsonrpc": "2.0", "id": 10, "method": "prompts/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 11, "method": "prompts/get", "params": {"name": "mindustry_task", "arguments": {"goal": "Inspect the core"}}},
     ]
     payload = "\n".join(json.dumps(m) for m in msgs) + "\n"
     proc = subprocess.run(
@@ -367,7 +444,21 @@ def main():
         fail(f"MCP api_invoke mlog failed: {text4[:300]}")
     if "isError" in responses.get(5, {}).get("result", {}) and responses[5]["result"]["isError"]:
         fail(f"MCP game_get_state failed: {responses.get(5)}")
-    ok("MCP stdio initialize/tools/list/api_search/api_invoke")
+    res_names = {r.get("uri") for r in responses.get(6, {}).get("result", {}).get("resources", [])}
+    if not {"minductor://guide", "minductor://state", "minductor://events", "minductor://tools"} <= res_names:
+        fail(f"MCP resources/list incomplete: {res_names}")
+    if "Minductor usage guide" not in json.dumps(responses.get(7)):
+        fail(f"MCP guide resource bad: {responses.get(7)}")
+    if "inGame" not in json.dumps(responses.get(8)):
+        fail(f"MCP state resource bad: {responses.get(8)}")
+    if "schematic" not in json.dumps(responses.get(9)):
+        fail(f"MCP tools resource bad: {responses.get(9)}")
+    prompts = responses.get(10, {}).get("result", {}).get("prompts", [])
+    if not prompts or prompts[0].get("name") != "mindustry_task":
+        fail(f"MCP prompts/list bad: {responses.get(10)}")
+    if "Inspect the core" not in json.dumps(responses.get(11)):
+        fail(f"MCP prompts/get bad: {responses.get(11)}")
+    ok("MCP stdio initialize/tools/list/api_search/api_invoke + resources/prompts")
 
     # 15. TUI PTY smoke
     env_tui = os.environ.copy()

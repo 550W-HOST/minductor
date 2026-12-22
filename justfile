@@ -28,6 +28,10 @@ smoke:
 integration:
     ./scripts/integration.sh
 
+# Build release binaries and install them into ~/.local/bin (or MINDUCTOR_INSTALL_DIR).
+install:
+    ./scripts/install.sh
+
 # Show the command to activate the development environment in this shell.
 env:
     @echo 'source scripts/dev-env.sh'
