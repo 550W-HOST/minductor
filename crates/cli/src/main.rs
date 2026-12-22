@@ -68,7 +68,7 @@ enum Command {
         #[arg(long, default_value_t = 22)]
         height: i32,
     },
-    /// Run the MCP stdio server
+    /// Run the MCP server (stdio by default, or Streamable HTTP with --http)
     Mcp {
         #[command(flatten)]
         opts: minductor_mcp::McpOptions,

@@ -20,6 +20,7 @@ use minductor_render::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -801,6 +802,36 @@ fn build_registry() -> Vec<ToolSpec> {
             vec![json!({})],
         ),
         spec(
+            "game.set_rules", "debug", "Update game rules (admin/debug)",
+            "Updates whitelisted Mindustry rules (booleans, unitCap/winWave, spacing and multiplier ranges) on the game thread. Requires MINDUCTOR_ENABLE_DEBUG=1 and the admin/debug profile category; returns the updated rules snapshot identical to game.get_rules.",
+            "admin",
+            schema_object(
+                json!({
+                    "infiniteResources": {"type": "boolean"},
+                    "waveTimer": {"type": "boolean"},
+                    "waves": {"type": "boolean"},
+                    "waveSending": {"type": "boolean"},
+                    "airUseSpawns": {"type": "boolean"},
+                    "wavesSpawnAtCores": {"type": "boolean"},
+                    "attackMode": {"type": "boolean"},
+                    "randomWaveAI": {"type": "boolean"},
+                    "unitCapVariable": {"type": "boolean"},
+                    "hideSpawns": {"type": "boolean"},
+                    "disableUnitCap": {"type": "boolean"},
+                    "possessionAllowed": {"type": "boolean"},
+                    "unitCap": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "winWave": {"type": "integer", "minimum": 0, "maximum": 100000},
+                    "waveSpacing": {"type": "number", "minimum": 0, "maximum": 100000},
+                    "initialWaveSpacing": {"type": "number", "minimum": 0, "maximum": 100000},
+                    "buildCostMultiplier": {"type": "number", "minimum": 0, "maximum": 100},
+                    "unitBuildSpeedMultiplier": {"type": "number", "minimum": 0, "maximum": 100},
+                    "unitMineSpeedMultiplier": {"type": "number", "minimum": 0, "maximum": 100}
+                }),
+                vec![],
+            ),
+            vec![json!({"waveSpacing": 1800, "unitMineSpeedMultiplier": 2.0}), json!({"waves": false})],
+        ),
+        spec(
             "content.tech_tree", "content", "Query the tech tree",
             "Lists tech tree nodes with content names, requirements, objectives, children, parent and unlock state.",
             "read",
@@ -843,6 +874,32 @@ fn build_registry() -> Vec<ToolSpec> {
                 vec!["x", "y", "w", "h"],
             ),
             vec![json!({"x": 109, "y": 71, "w": 8, "h": 6, "name": "demo"})],
+        ),
+        spec(
+            "schematic.rotate", "schematic", "Rotate a schematic",
+            "Returns a rotated base64 schematic plus full metadata/tiles. rotation is quarter turns 0..3.",
+            "read",
+            schema_object(
+                json!({
+                    "base64": prop("string", "Base64 .msch schematic string"),
+                    "rotation": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Quarter turns (0..3)"}
+                }),
+                vec!["base64", "rotation"],
+            ),
+            vec![json!({"base64": "<msch base64>", "rotation": 1})],
+        ),
+        spec(
+            "schematic.diff", "schematic", "Diff two schematics tile by tile",
+            "Compares two base64 schematics by tile coordinates: added, missing and changed tiles (block/rotation/config) plus dimension changes.",
+            "read",
+            schema_object(
+                json!({
+                    "a": prop("string", "Base schematic base64"),
+                    "b": prop("string", "Target schematic base64")
+                }),
+                vec!["a", "b"],
+            ),
+            vec![json!({"a": "<base64 A>", "b": "<base64 B>"})],
         ),
         spec(
             "schematic.place", "schematic", "Place a schematic",
@@ -2350,6 +2407,38 @@ async fn dispatch(
                 data,
             ))
         }
+        "game.set_rules" => {
+            let mut body = Map::new();
+            if let Some(obj) = args.as_object() {
+                for (k, v) in obj {
+                    if k == "kind" || v.is_null() {
+                        continue;
+                    }
+                    body.insert(k.clone(), v.clone());
+                }
+            }
+            if body.is_empty() {
+                return Err(ToolError::input("provide at least one writable rule field"));
+            }
+            body.insert("kind".into(), json!("set_rules"));
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let rules = op
+                .pointer("/data/rules")
+                .cloned()
+                .ok_or_else(|| ToolError::internal("set_rules response missing rules snapshot"))?;
+            let changed = op
+                .pointer("/data/changed")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Ok(ToolResult::new(
+                format!(
+                    "Rules updated: {}",
+                    serde_json::to_string(&changed).unwrap_or_default()
+                ),
+                rules,
+            ))
+        }
         "content.tech_tree" => {
             let query = arg_str(args, "query").unwrap_or_default();
             let limit = arg_i64(args, "limit").unwrap_or(100);
@@ -2377,6 +2466,50 @@ async fn dispatch(
             Ok(ToolResult::new(
                 format!("Schematic '{name}' {w}x{h}, {count} tiles"),
                 data,
+            ))
+        }
+        "schematic.rotate" => {
+            let base64 = req_str(args, "base64")?;
+            let rotation = req_i64(args, "rotation")?;
+            let modc = get_mod().await?;
+            let data = modc.schematic_rotate(&base64, rotation).await?;
+            let w = data.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+            let h = data.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+            let count = data.get("tileCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Rotated schematic by {rotation} quarter-turn(s): {w}x{h}, {count} tiles"),
+                data,
+            ))
+        }
+        "schematic.diff" => {
+            let a = req_str(args, "a")?;
+            let b = req_str(args, "b")?;
+            let modc = get_mod().await?;
+            let info_a = modc.schematic_info(&a, true).await?;
+            let info_b = modc.schematic_info(&b, true).await?;
+            let diff = diff_schematics(&info_a, &info_b)?;
+            let same = diff.get("same").and_then(|v| v.as_bool()).unwrap_or(false);
+            let changed = diff
+                .pointer("/counts/changed")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let added = diff
+                .pointer("/counts/added")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let missing = diff
+                .pointer("/counts/missing")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                if same {
+                    "Schematics are identical".to_string()
+                } else {
+                    format!(
+                        "Schematic diff: +{added} added, -{missing} missing, ~{changed} changed"
+                    )
+                },
+                diff,
             ))
         }
         "schematic.export" => {
@@ -2468,6 +2601,99 @@ async fn dispatch(
         "view.get_frame" => get_frame(args).await,
         other => Err(ToolError::not_found(format!("No such tool: {other}"))),
     }
+}
+
+fn schematic_tile_snapshot(tile: &Value) -> Value {
+    let mut snap = Map::new();
+    snap.insert("x".into(), tile.get("x").cloned().unwrap_or(json!(0)));
+    snap.insert("y".into(), tile.get("y").cloned().unwrap_or(json!(0)));
+    snap.insert(
+        "block".into(),
+        tile.get("block").cloned().unwrap_or(json!("")),
+    );
+    snap.insert(
+        "rotation".into(),
+        tile.get("rotation").cloned().unwrap_or(json!(0)),
+    );
+    if let Some(cfg) = tile.get("config") {
+        if !cfg.is_null() {
+            snap.insert("config".into(), cfg.clone());
+        }
+    }
+    Value::Object(snap)
+}
+
+fn collect_schematic_tiles(info: &Value) -> Result<BTreeMap<(i64, i64), Value>, ToolError> {
+    let tiles = info
+        .get("tiles")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ToolError::input("schematic info missing tiles array"))?;
+    let mut map = BTreeMap::new();
+    for tile in tiles {
+        let x = tile.get("x").and_then(|v| v.as_i64()).unwrap_or(0);
+        let y = tile.get("y").and_then(|v| v.as_i64()).unwrap_or(0);
+        map.insert((y, x), schematic_tile_snapshot(tile));
+    }
+    Ok(map)
+}
+
+fn diff_schematics(a: &Value, b: &Value) -> Result<Value, ToolError> {
+    let tiles_a = collect_schematic_tiles(a)?;
+    let tiles_b = collect_schematic_tiles(b)?;
+    let mut keys: BTreeSet<(i64, i64)> = BTreeSet::new();
+    keys.extend(tiles_a.keys().copied());
+    keys.extend(tiles_b.keys().copied());
+    let mut added = Vec::new();
+    let mut missing = Vec::new();
+    let mut changed = Vec::new();
+    let mut same = 0i64;
+    for key in keys {
+        match (tiles_a.get(&key), tiles_b.get(&key)) {
+            (None, Some(tile_b)) => added.push(tile_b.clone()),
+            (Some(tile_a), None) => missing.push(tile_a.clone()),
+            (Some(tile_a), Some(tile_b)) => {
+                let equal = tile_a.get("block") == tile_b.get("block")
+                    && tile_a.get("rotation") == tile_b.get("rotation")
+                    && tile_a.get("config").cloned().unwrap_or(Value::Null)
+                        == tile_b.get("config").cloned().unwrap_or(Value::Null);
+                if equal {
+                    same += 1;
+                } else {
+                    changed.push(json!({
+                        "x": key.1,
+                        "y": key.0,
+                        "a": tile_a,
+                        "b": tile_b
+                    }));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    let width_a = a.get("width").cloned().unwrap_or(json!(0));
+    let width_b = b.get("width").cloned().unwrap_or(json!(0));
+    let height_a = a.get("height").cloned().unwrap_or(json!(0));
+    let height_b = b.get("height").cloned().unwrap_or(json!(0));
+    let dimensions_changed = width_a != width_b || height_a != height_b;
+    Ok(json!({
+        "same": added.is_empty() && missing.is_empty() && changed.is_empty() && !dimensions_changed,
+        "dimensionsChanged": dimensions_changed,
+        "widthA": width_a,
+        "heightA": height_a,
+        "widthB": width_b,
+        "heightB": height_b,
+        "added": added,
+        "missing": missing,
+        "changed": changed,
+        "counts": {
+            "aTiles": tiles_a.len(),
+            "bTiles": tiles_b.len(),
+            "added": added.len(),
+            "missing": missing.len(),
+            "changed": changed.len(),
+            "same": same
+        }
+    }))
 }
 
 fn frame_result_from_mod(data: Value) -> Result<ToolResult, ToolError> {
@@ -2864,6 +3090,54 @@ mod tests {
         let result = frame_result_from_mod(data).expect("frame result");
         assert!(result.image.is_none());
         assert_eq!(result.data["format"], "rgba");
+    }
+
+    #[test]
+    fn schematic_diff_detects_added_missing_changed_and_same() {
+        let a = json!({
+            "width": 2, "height": 2,
+            "tiles": [
+                {"x": 0, "y": 0, "block": "sorter", "rotation": 0, "config": "lead"},
+                {"x": 1, "y": 0, "block": "conveyor", "rotation": 0},
+                {"x": 0, "y": 1, "block": "duo", "rotation": 0}
+            ]
+        });
+        let b = json!({
+            "width": 3, "height": 2,
+            "tiles": [
+                {"x": 0, "y": 0, "block": "sorter", "rotation": 1, "config": "lead"},
+                {"x": 1, "y": 0, "block": "conveyor", "rotation": 0},
+                {"x": 2, "y": 1, "block": "router", "rotation": 0}
+            ]
+        });
+        let diff = diff_schematics(&a, &b).unwrap();
+        assert_eq!(diff["same"], false);
+        assert_eq!(diff["dimensionsChanged"], true);
+        assert_eq!(diff["counts"]["same"], 1);
+        assert_eq!(diff["counts"]["changed"], 1);
+        assert_eq!(diff["counts"]["added"], 1);
+        assert_eq!(diff["counts"]["missing"], 1);
+        let changed = &diff["changed"][0];
+        assert_eq!(changed["x"], 0);
+        assert_eq!(changed["y"], 0);
+        assert_eq!(changed["a"]["rotation"], 0);
+        assert_eq!(changed["b"]["rotation"], 1);
+        assert_eq!(diff["added"][0]["block"], "router");
+        assert_eq!(diff["missing"][0]["block"], "duo");
+        let same = diff_schematics(&a, &a).unwrap();
+        assert_eq!(same["same"], true);
+        assert_eq!(same["counts"]["changed"], 0);
+    }
+
+    #[test]
+    fn schematic_diff_detects_config_change() {
+        let a = json!({"width": 1, "height": 1, "tiles": [{"x": 0, "y": 0, "block": "sorter", "rotation": 0, "config": "lead"}]});
+        let b = json!({"width": 1, "height": 1, "tiles": [{"x": 0, "y": 0, "block": "sorter", "rotation": 0, "config": "copper"}]});
+        let diff = diff_schematics(&a, &b).unwrap();
+        assert_eq!(diff["same"], false);
+        assert_eq!(diff["counts"]["changed"], 1);
+        assert_eq!(diff["changed"][0]["a"]["config"], "lead");
+        assert_eq!(diff["changed"][0]["b"]["config"], "copper");
     }
 
     #[test]

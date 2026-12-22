@@ -5,6 +5,9 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 ## [Unreleased]
 
 ### Added
+- **MCP resource subscriptions / server-initiated notifications (Streamable HTTP)**: HTTP `initialize` advertises `resources.subscribe=true`; `resources/subscribe` / `resources/unsubscribe` for `minductor://events` (daemon `/v1/stream` background task, `notifications/resources/updated` + `notifications/message` per event, exponential reconnect) and `minductor://state` (1s poll + change detection). GET `/mcp` SSE now carries server-initiated `event: message` notifications plus keepalive; per-session bounded broadcast (128) with lagged-resource re-read hints; unsubscribe aborts tasks; DELETE closes SSE; permission checks against profile/include/exclude; stdio returns -32601 with explanation. Unit tests + e2e subscription/unsubscribe/session-stop checks.
+- **game.set_rules (admin/debug)**: whitelisted rule updates with type/range validation and atomic application, returns updated rules snapshot identical to `game.get_rules`; admin-only (`debug` category) + `MINDUCTOR_ENABLE_DEBUG=1`; `rules.updated` event. E2E verifies update/restore + invalid field/type.
+- **Schematic rotate/diff**: `schematic.rotate {base64, rotation 0..3}` (mod `/v1/schematics/rotate`, client method, `Schematics.rotate`) returns rotated base64 + info; `schematic.diff {a,b}` compares tiles (added/missing/changed block/rotation/config + dimension changes), with Rust unit tests. E2E verifies rotation change detection, identical schematics and invalid inputs.
 - **MCP Streamable HTTP transport**: `minductor mcp --http --bind --port --token` / `minductor-mcp --http ...` while keeping stdio compatible. Implements POST `/mcp` (JSON or SSE negotiated), GET `/mcp` (bounded SSE keepalive), DELETE `/mcp` session termination, `Mcp-Session-Id` lifecycle (400 missing/404 unknown), optional Bearer auth (`--token` / `MINDUCTOR_MCP_TOKEN`, loopback-only without token), and `GET /health`; all tools/resources/prompts and profile filters shared with stdio. Unit tests + e2e coverage on isolated port 47640.
 - **Possession**: `action.possess {unitId}` and `action.release`; validates `rules.possessionAllowed`, team, self, player control and `playerControllable`, parks/restores home assistant body + controllers, cancels active ops, reports controller/target/home ids; `rules` snapshot exposes `possessionAllowed`, `unit` snapshots expose `controller`.
 - **Logic processor links**: `logic.get_links {id}` and `logic.set_links {id, links}` (mod GET/POST `/v1/logic/processors/{id}/links`, client methods), validating target buildings/range/duplicate names, rebuilding `linkMap` and executor links; `logic.get_processor` also includes `linkMap`.
@@ -23,12 +26,13 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 - **Engineering**
   - `.github/workflows/ci.yml` (Temurin 17 + Rust fmt/clippy/test + Mindustry v160.8 server jar sha256 + isolated integration + artifact upload).
   - `just fmt`, `just clippy`, `just ci`; integration script supports `JAVA_HOME` (CI) and local `tools/jdk-17` layouts.
-  - Integration suite expanded to 24 checks (repair/research/factory, possess/release, logic links, event hub multi-subscriber/heartbeat/filter, MCP stdio + Streamable HTTP, headless `view.get_frame` 501).
+  - Integration suite expanded to 25 checks (repair/research/factory, possess/release, logic links, schematic rotate/diff, game.set_rules, event hub multi-subscriber/heartbeat/filter, MCP stdio + Streamable HTTP + resource subscriptions, headless `view.get_frame` 501).
 
 ### Notes
-- 56 daemon tools total.
+- 59 daemon tools total.
 - Desktop framebuffer capture is compile-verified and unit-tested on the daemon parsing side, but not exercised on a machine with DISPLAY/GL in this batch.
-- MCP Streamable HTTP implements the core request/SSE/session/auth flow; server-initiated MCP notifications over GET SSE are keepalive-only in this batch.
+- MCP server-initiated resource subscriptions are supported on Streamable HTTP only; stdio keeps request/response + resources/read and rejects `resources/subscribe` with -32601.
+- `game.set_rules` is restricted to admin profile (`debug` category) and requires `MINDUCTOR_ENABLE_DEBUG=1`.
 
 ## [0.1.0] - 2026-12-22 (MVP series)
 

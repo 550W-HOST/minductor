@@ -85,6 +85,7 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 | `POST /v1/logic/processors/{id}/links` | `{links:[{x,y,name?}]}`：校验目标建筑/范围/重名，替换 links、重建 linkMap 并 `updateLinks()` |
 | `GET /v1/tech` | 科技树节点（新增 `researched` 显式研究状态、`alwaysUnlocked`、`unlocked` 等） |
 | `GET /v1/frame?format=png\|jpeg\|rgba&width=&height=` | 桌面 mod framebuffer 抓帧（headless 返回 501 unsupported）；返回 format/mimeType/data(base64)/bytes/width/height/sourceWidth/sourceHeight |
+| `POST /v1/schematics/rotate` | `{base64, rotation(0..3)}` → `Schematics.rotate` 后重新编码，返回 base64 + 完整 info/tiles |
 
 约束：area 的 `w,h > 0` 且必须在地图内，`w*h <= 32768`（`MAX_AREA_TILES`）；tile 越界返回 404；游戏线程等待超时返回 503 `game_timeout`。
 
@@ -112,6 +113,7 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 - `possess {unitId}`：校验 `rules.possessionAllowed`、同队、非自身、非玩家控制、`unit.type.playerControllable`；取消当前 assistant 活跃 op，保存原 assistant body/`AssistantController` 与目标原 controller，将 `assistant` 切换到目标并挂新 `AssistantController`；数据返回 `unitId/type/homeAssistantId/previousController`。
 - `release`：取消活跃 op，恢复被附身单位原 controller/AI（或 resetController），恢复停靠的 home body 与其 controller（若 home 丢失则在 core 重新生成），返回 `assistantId/restoredController/restoredHome`；未附身返回 409 `not_possessing`。
 - `damage_building {buildingId?|x,y, amount?}` / `set_health {buildingId?|x,y, health}`：仅 `MINDUCTOR_ENABLE_DEBUG=1`，用于修复测试。
+- `set_rules {field...}`：仅 `MINDUCTOR_ENABLE_DEBUG=1`；白名单布尔（infiniteResources/waveTimer/waves/waveSending/airUseSpawns/wavesSpawnAtCores/attackMode/randomWaveAI/unitCapVariable/hideSpawns/disableUnitCap/possessionAllowed）、整数（unitCap 1..10000、winWave 0..100000）与数值（waveSpacing/initialWaveSpacing 0..100000；*Multiplier 0..100）；先整体校验再原子应用，未知字段/类型错误返回 400；触发 `rules.updated` 事件并返回 `{changed, rules}`（rules 与 `game.get_rules` 结构一致）。
 - `schematic_place {base64, x, y, rotation?, instant?, timeoutTicks?}`：x,y 为 schematic 左上角（内部换算 Mindustry 中心坐标）；默认转 BuildPlan 队列并追踪目标；`instant=true` 需 `MINDUCTOR_ENABLE_DEBUG=1`，直接 `Schematics.place`。
 - `pause` / `resume` / `start_wave`：立即完成。
 
@@ -270,11 +272,14 @@ allowed(tool) = profile_allows(category)
 | `logic.write_memory` | logic | write | `{id,index,value}` |
 | `schematic.info` | schematic | read | `{base64,includeTiles?}` |
 | `schematic.export` | schematic | read | `{x,y,w,h,name?,description?}` |
+| `schematic.rotate` | schematic | read | `{base64, rotation 0..3}` → 旋转后 base64 + info/tiles |
+| `schematic.diff` | schematic | read | `{a, b}` → added/missing/changed(block/rotation/config)+dimensions/counts |
 | `schematic.place` | schematic | write | `{base64,x,y,rotation?,instant?,timeoutTicks?}` |
 | `debug.give` | debug | admin | `{item, amount?}`（需 MINDUCTOR_ENABLE_DEBUG=1） |
 | `debug.spawn_unit` | debug | admin | `{type?,team?,x?,y?,count?}`（需 MINDUCTOR_ENABLE_DEBUG=1） |
 | `debug.damage_building` | debug | admin | `{buildingId?\|x,y, amount?}`（需 MINDUCTOR_ENABLE_DEBUG=1） |
 | `debug.set_health` | debug | admin | `{buildingId?\|x,y, health}`（需 MINDUCTOR_ENABLE_DEBUG=1） |
+| `game.set_rules` | debug | admin | 白名单规则字段（需 MINDUCTOR_ENABLE_DEBUG=1 且 admin profile）→ 更新后的 rules 快照 |
 | `events.watch` | events | read | `since?,types?(string\|array),timeoutMs?,max?` |
 | `view.render_map` | view | read | `x?,y?,w?,h?,scale?,format?,grid?,highlightAssistant?` |
 | `view.get_frame` | view | read | `format?=png\|jpeg\|rgba,width?,height?`（桌面抓帧；headless 501 unsupported） |
@@ -346,10 +351,15 @@ daemon 启动时创建一个上游任务 `run_upstream` 持续连接 mod `/v1/st
 `minductor mcp --http [--bind 127.0.0.1] [--port 8765] [--token ...]`（独立二进制 `minductor-mcp --http ...` 同理）：
 
 - **POST /mcp**：解析单个 JSON-RPC 对象。`initialize` 创建会话并返回 `Mcp-Session-Id` 响应头；后续请求必须携带该头（缺失 400，未知/已终止 404）。通知（`notifications/initialized`）返回 202 无 body。响应内容协商：默认 `application/json`；`Accept` 仅含 `text/event-stream` 或 `?stream=1` 时返回 `text/event-stream`（`event: message\ndata: {...}\n\n`）。JSON-RPC/工具错误按协议返回（工具错误为 result.isError）。
-- **GET /mcp**：校验会话后返回 SSE keepalive 流（`: connected` / `: keepalive`），`?maxSeconds=N` 限制时长，客户端断开即结束；用于满足 MCP SSE 流式响应能力。
-- **DELETE /mcp**：终止并移除会话，返回 204；再使用旧会话返回 404。
+- **GET /mcp**：校验会话后返回 SSE 流（`: connected` / `: keepalive` + 服务端主动推送的 `event: message` 通知），`?maxSeconds=N` 限制时长，客户端断开即结束。
+- **DELETE /mcp**：关闭并移除会话（中止订阅任务、清理监听），返回 204；再使用旧会话返回 404。
+- **资源订阅（HTTP 会话）**：`initialize` 在 HTTP 下返回 `capabilities.resources.subscribe=true`；`resources/subscribe` / `resources/unsubscribe` 支持 `minductor://events` 与 `minductor://state`，并校验对应工具（`events.watch` / `game.get_state`）在当前 profile/include/exclude 下允许，否则返回 -32003。
+  - events 后台任务连接 daemon `/v1/stream`（since=-1，断线退避重连并按最后 seq 续传），每个事件发送 `notifications/resources/updated {uri}` 与 `notifications/message`（logger `minductor.events`，data 含 uri/seq/tick/type/summary 截断）；
+  - state 后台任务每秒调用 `game.get_state`，与上一指纹比较，变化时发送更新与 `minductor.state` 摘要；
+  - 每会话广播 channel 容量 128；慢客户端 Lagged 时收到 `notifications/resources/updated`（`reason:"lagged", skipped:N`）提示重读资源，不阻塞其它会话/上游；unsubscribe 立即 abort 任务；DELETE 会话 close 会发送 `notifications/minductor/session_closed`、中止任务并使 GET SSE 结束；2 小时空闲会话在新建会话时清理。
+  - stdio 模式不提供主动订阅（`resources/subscribe` 返回 -32601）。
 - **鉴权**：`--token` 或 `MINDUCTOR_MCP_TOKEN` 设置后要求 `Authorization: Bearer <token>`（失败 401 + `WWW-Authenticate: Bearer`）；无 token 时仅允许 loopback bind，非 loopback 启动直接拒绝；`GET /health` 用于就绪检查。
-- 会话表内存存储（创建时间/最近使用时间，2 小时空闲清理），支持 initialize/tools/resources/prompts/ping 全部方法。
+- 会话表内存存储（最近使用时间，2 小时空闲清理），支持 initialize/tools/resources/prompts/ping 全部方法。
 
 ### 8.2 stdio 适配
 
@@ -389,7 +399,7 @@ daemon 启动时创建一个上游任务 `run_upstream` 持续连接 mod `/v1/st
 
 - **桌面真实帧**：桌面 mod `/v1/frame` 与 daemon `view.get_frame` 代码路径已完成编译验证，待有 DISPLAY/GL 的桌面机器实测；headless 保持 501。
 - **流式进阶**：状态/区域增量订阅（delta）、多游戏会话 hub 路由（当前 hub 单上游、session 变化重置）、MCP HTTP 会话持久化/多节点。
-- **更多动作**：工厂队列插入/取消、payload/物流细粒度操作、规则修改（debug/admin 门控）；`possess/release` 已实现同队可操控单位附身与 controller/home 恢复。
+- **更多动作**：工厂队列插入/取消、payload/物流细粒度操作；`possess/release`、白名单 `game.set_rules`（debug/admin）、schematic 旋转/差异已实现。
 - **蓝图进阶**：schematic 旋转/差异对比/成本校验/批量放置策略与结构搜索。
 - **mlog 进阶**：display/links 可视化、代码模板、跳转/指令级严格校验与调试器。
 - **工程化**：CI 已覆盖 fmt/clippy/test/隔离 e2e（`.github/workflows/ci.yml`）；后续可加发布包/校验和、许可证确认。

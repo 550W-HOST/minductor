@@ -132,6 +132,8 @@ def main():
         fail("full/admin debug boundary incorrect")
     if "debug.damage_building" in full or "debug.damage_building" not in admin:
         fail("full/admin debug boundary incorrect for debug.damage_building")
+    if "game.set_rules" in full or "game.set_rules" not in admin:
+        fail("full/admin debug boundary incorrect for game.set_rules")
     if "action.repair" not in builder or "action.research" not in builder or "action.set_factory_plan" not in builder:
         fail("builder profile missing new action tools")
     st, res = http("POST", "/v1/tools/call", {"name": "military.attack", "args": {"x": 100, "y": 73}, "profile": "builder"})
@@ -428,7 +430,33 @@ def main():
     rules = ok_tool("game.get_rules")["data"]
     if "infiniteResources" not in rules or "mode" not in rules or "possessionAllowed" not in rules:
         fail(f"rules shape unexpected: {rules}")
-    ok("content.tech_tree + game.get_waves + game.get_rules")
+    # game.set_rules (admin/debug)
+    rules_before = ok_tool("game.get_rules")["data"]
+    st, sr = tool("game.set_rules", {"waveSpacing": 1234.5, "unitMineSpeedMultiplier": 2.5})
+    if st != 200:
+        fail(f"game.set_rules failed: {st} {sr}")
+    sr_data = sr["data"]
+    if abs(float(sr_data.get("waveSpacing", 0)) - 1234.5) > 0.01 or abs(float(sr_data.get("unitMineSpeedMultiplier", 0)) - 2.5) > 0.01:
+        fail(f"game.set_rules result mismatch: {sr_data}")
+    live_rules = ok_tool("game.get_rules")["data"]
+    if abs(float(live_rules.get("waveSpacing", 0)) - 1234.5) > 0.01 or abs(float(live_rules.get("unitMineSpeedMultiplier", 0)) - 2.5) > 0.01:
+        fail(f"game.get_rules after set_rules mismatch: {live_rules}")
+    st, bad_rule = tool("game.set_rules", {"noSuchRule": True}, expect_ok=False)
+    if st != 400:
+        fail(f"unknown rule should be 400: {st} {bad_rule}")
+    st, bad_type = tool("game.set_rules", {"waveTimer": "yes"}, expect_ok=False)
+    if st != 400:
+        fail(f"wrong rule type should be 400: {st} {bad_type}")
+    st, rr = tool("game.set_rules", {
+        "waveSpacing": rules_before["waveSpacing"],
+        "unitMineSpeedMultiplier": rules_before["unitMineSpeedMultiplier"],
+    })
+    if st != 200:
+        fail(f"restore rules failed: {st} {rr}")
+    restored_rules = ok_tool("game.get_rules")["data"]
+    if abs(float(restored_rules["waveSpacing"]) - float(rules_before["waveSpacing"])) > 0.01:
+        fail(f"rules restore mismatch: {restored_rules['waveSpacing']} vs {rules_before['waveSpacing']}")
+    ok("content.tech_tree + game.get_waves + game.get_rules + game.set_rules")
 
     # 10c. schematic export/info/place (single sorter roundtrip)
     st, exp = tool("schematic.export", {"x": sorter_pos[0], "y": sorter_pos[1], "w": 1, "h": 1, "name": "e2e-sorter", "description": "roundtrip"})
@@ -461,6 +489,37 @@ def main():
     if tile.get("block") != "sorter" or tile.get("building", {}).get("config") != "lead":
         fail(f"schematic roundtrip tile mismatch: {tile}")
     ok("schematic.export/info/place roundtrip")
+
+    # schematic rotate/diff
+    orig_info = ok_tool("schematic.info", {"base64": b64, "includeTiles": True})["data"]
+    orig_rot = int(orig_info["tiles"][0].get("rotation", 0))
+    st, rot_res = tool("schematic.rotate", {"base64": b64, "rotation": 1})
+    if st != 200 or not rot_res.get("data", {}).get("base64"):
+        fail(f"schematic.rotate failed: {st} {rot_res}")
+    rot_b64 = rot_res["data"]["base64"]
+    rot_info = ok_tool("schematic.info", {"base64": rot_b64, "includeTiles": True})["data"]
+    exp_rot = (orig_rot + 1) % 4
+    if int(rot_info["tiles"][0].get("rotation", -1)) != exp_rot:
+        fail(f"rotated tile rotation mismatch: {rot_info['tiles']} expected {exp_rot}")
+    st, diff = tool("schematic.diff", {"a": b64, "b": rot_b64})
+    if st != 200:
+        fail(f"schematic.diff failed: {st} {diff}")
+    dd = diff["data"]
+    if dd.get("same") or dd.get("counts", {}).get("changed", 0) < 1:
+        fail(f"schematic.diff should detect rotation change: {dd}")
+    ch = dd["changed"][0]
+    if int(ch["a"].get("rotation", -1)) == int(ch["b"].get("rotation", -1)):
+        fail(f"diff changed tile rotations identical: {ch}")
+    st, diff_same = tool("schematic.diff", {"a": b64, "b": b64})
+    if st != 200 or not diff_same["data"].get("same") or diff_same["data"]["counts"]["changed"] != 0:
+        fail(f"schematic.diff identical should be same: {st} {diff_same}")
+    st, bad_rot = tool("schematic.rotate", {"base64": b64, "rotation": 4}, expect_ok=False)
+    if st == 200:
+        fail(f"invalid rotation 4 accepted: {bad_rot}")
+    st, bad_diff = tool("schematic.diff", {"a": "!!!not-base64!!!", "b": b64}, expect_ok=False)
+    if st == 200:
+        fail(f"invalid schematic diff accepted: {bad_diff}")
+    ok("schematic.rotate + schematic.diff (changed/same/invalid)")
 
     # 10d. debug health + action.repair (native heal path)
     tile = ok_tool("world.get_tile", {"x": sorter_pos[0], "y": sorter_pos[1]})["data"]
@@ -844,6 +903,73 @@ def main():
         ctype = hdrs.get("Content-Type", hdrs.get("content-type", ""))
         if st != 200 or "text/event-stream" not in ctype or ": connected" not in raw:
             fail(f"MCP HTTP GET SSE stream bad: {st} {ctype} {raw[:200]}")
+        # resource subscriptions: GET SSE server-initiated notifications
+        st, _, raw = mcp_http("POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 20, "method": "resources/subscribe",
+            "params": {"uri": "minductor://events"},
+        }, sess_headers)
+        if st != 200 or '"result"' not in raw:
+            fail(f"MCP HTTP resources/subscribe events failed: {st} {raw[:300]}")
+        sub_state = {"lines": [], "ready": threading.Event(), "stop": False, "error": None}
+        def sub_reader():
+            hdrs = dict(sess_headers)
+            hdrs["Accept"] = "text/event-stream"
+            try:
+                req = urllib.request.Request(mcp_base + "/mcp?maxSeconds=20", headers=hdrs, method="GET")
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    if resp.status == 200:
+                        sub_state["ready"].set()
+                    for rawline in resp:
+                        line = rawline.decode(errors="replace").strip()
+                        if line:
+                            sub_state["lines"].append(line)
+                        if sub_state["stop"]:
+                            break
+            except Exception as e:
+                sub_state["error"] = str(e)
+                sub_state["ready"].set()
+        sub_thread = threading.Thread(target=sub_reader, daemon=True)
+        sub_thread.start()
+        if not sub_state["ready"].wait(3):
+            fail(f"MCP HTTP subscription GET stream not ready: {sub_state}")
+        time.sleep(0.5)
+        def wait_sub(needle, timeout=4.0):
+            end = time.time() + timeout
+            while time.time() < end:
+                if any(needle in ln for ln in list(sub_state["lines"])):
+                    return True
+                time.sleep(0.05)
+            return False
+        ok_tool("debug.give", {"item": "copper", "amount": 1})
+        if not wait_sub("notifications/resources/updated", 4.0) or not wait_sub("minductor://events", 4.0):
+            fail(f"MCP HTTP events subscription did not receive updated notification: {sub_state['lines'][-8:]}")
+        if not wait_sub("notifications/message", 1.0):
+            fail(f"MCP HTTP events subscription missing message notification: {sub_state['lines'][-8:]}")
+        st, _, raw = mcp_http("POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 21, "method": "resources/subscribe",
+            "params": {"uri": "minductor://state"},
+        }, sess_headers)
+        if st != 200:
+            fail(f"MCP HTTP resources/subscribe state failed: {st} {raw[:200]}")
+        if not wait_sub("minductor://state", 5.0):
+            fail(f"MCP HTTP state subscription did not receive updated notification: {sub_state['lines'][-8:]}")
+        st, _, raw = mcp_http("POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 22, "method": "resources/unsubscribe",
+            "params": {"uri": "minductor://events"},
+        }, sess_headers)
+        if st != 200:
+            fail(f"MCP HTTP resources/unsubscribe events failed: {st} {raw[:200]}")
+        time.sleep(0.5)
+        before_events = sum(1 for ln in list(sub_state["lines"]) if "minductor://events" in ln)
+        ok_tool("debug.give", {"item": "copper", "amount": 1})
+        time.sleep(1.0)
+        after_events = sum(1 for ln in list(sub_state["lines"]) if "minductor://events" in ln)
+        if after_events != before_events:
+            fail(f"MCP HTTP events notifications continued after unsubscribe: {before_events}->{after_events}")
+        mcp_http("POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 23, "method": "resources/unsubscribe",
+            "params": {"uri": "minductor://state"},
+        }, sess_headers)
         # DELETE session -> 204, then old session rejected 404
         st, _, raw = mcp_http("DELETE", "/mcp", headers=sess_headers)
         if st != 204:
@@ -851,7 +977,11 @@ def main():
         st, _, raw = mcp_http("POST", "/mcp", {"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": {}}, sess_headers)
         if st != 404:
             fail(f"MCP HTTP terminated session should be 404, got {st} {raw[:200]}")
-        ok("MCP Streamable HTTP (auth/session/initialize/tools/resources/prompts/SSE/DELETE)")
+        sub_state["stop"] = True
+        sub_thread.join(timeout=3)
+        if sub_thread.is_alive():
+            fail(f"MCP HTTP subscription GET stream did not stop after session DELETE: {sub_state['error']}")
+        ok("MCP Streamable HTTP (auth/session/tools/resources/prompts/SSE/subscriptions/DELETE)")
     finally:
         if mcp_http_proc.poll() is None:
             mcp_http_proc.terminate()

@@ -250,6 +250,20 @@ public final class BridgeServer {
             exchange.sendJson(200, bridge.logicProcessorJson(parseId(rest, "processor")));
             return;
         }
+        if (path.equals("/v1/schematics/rotate")) {
+            requireMethod(method, "POST");
+            Jval body = parseBody(request);
+            Jval base64Value = body.get("base64");
+            if (base64Value == null || base64Value.isNull()) {
+                throw new ApiException(400, "bad_request", "Missing field: base64");
+            }
+            Jval rotationValue = body.get("rotation");
+            if (rotationValue == null || rotationValue.isNull() || !rotationValue.isNumber()) {
+                throw new ApiException(400, "bad_request", "Missing numeric field: rotation");
+            }
+            exchange.sendJson(200, bridge.schematicRotate(base64Value.asString(), rotationValue.asInt()));
+            return;
+        }
         if (path.equals("/v1/frame")) {
             requireMethod(method, "GET");
             String format = request.param("format", "png");

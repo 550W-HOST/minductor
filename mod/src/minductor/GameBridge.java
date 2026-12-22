@@ -779,6 +779,7 @@ public final class GameBridge {
             actions.add("spawn_unit");
             actions.add("damage_building");
             actions.add("set_health");
+            actions.add("set_rules");
         }
         Jval endpoints = Jval.newArray();
         for (String endpoint : new String[]{"/v1/health", "/v1/capabilities", "/v1/state",
@@ -1339,6 +1340,35 @@ public final class GameBridge {
         return call(() -> schematicJson(parseSchematic(base64), includeTiles));
     }
 
+    public Jval schematicRotate(String base64, int rotation) throws ApiException {
+        if (rotation < 0 || rotation > 3) {
+            throw new ApiException(400, "bad_request", "rotation must be 0..3 quarter turns");
+        }
+        return call(() -> {
+            Schematic original = parseSchematic(base64);
+            Schematic rotated;
+            try {
+                rotated = Schematics.rotate(original, rotation);
+            } catch (Throwable error) {
+                throw new ApiException(500, "rotate_failed",
+                        "Failed to rotate schematic: " + error.getClass().getSimpleName() + ": " + error.getMessage());
+            }
+            if (rotated == null) rotated = original;
+            String encoded;
+            try {
+                Schematics writer = Vars.schematics != null ? Vars.schematics : new Schematics();
+                encoded = writer.writeBase64(rotated);
+            } catch (Throwable error) {
+                throw new ApiException(500, "rotate_failed", "Failed to encode rotated schematic: " + error.getMessage());
+            }
+            return schematicJson(rotated, true)
+                    .put("base64", encoded)
+                    .put("rotation", rotation)
+                    .put("sourceWidth", original.width)
+                    .put("sourceHeight", original.height);
+        });
+    }
+
     public Jval schematicExport(int x, int y, int w, int h, String name, String description) throws ApiException {
         return call(() -> {
             int mapW = Vars.world.width();
@@ -1654,35 +1684,37 @@ public final class GameBridge {
         });
     }
 
+    private Jval rulesSnapshot() {
+        mindustry.game.Rules rules = Vars.state.rules;
+        return Jval.newObject()
+                .put("infiniteResources", rules.infiniteResources)
+                .put("waveTimer", rules.waveTimer)
+                .put("waves", rules.waves)
+                .put("waveSending", rules.waveSending)
+                .put("airUseSpawns", rules.airUseSpawns)
+                .put("wavesSpawnAtCores", rules.wavesSpawnAtCores)
+                .put("attackMode", rules.attackMode)
+                .put("randomWaveAI", rules.randomWaveAI)
+                .put("unitCapVariable", rules.unitCapVariable)
+                .put("hideSpawns", rules.hideSpawns)
+                .put("waveSpacing", round2(rules.waveSpacing))
+                .put("initialWaveSpacing", round2(rules.initialWaveSpacing))
+                .put("winWave", rules.winWave)
+                .put("unitCap", rules.unitCap)
+                .put("disableUnitCap", rules.disableUnitCap)
+                .put("buildCostMultiplier", round2(rules.buildCostMultiplier))
+                .put("unitBuildSpeedMultiplier", round2(rules.unitBuildSpeedMultiplier))
+                .put("unitMineSpeedMultiplier", round2(rules.unitMineSpeedMultiplier))
+                .put("possessionAllowed", rules.possessionAllowed)
+                .put("logicUnitControl", rules.logicUnitControl)
+                .put("mode", rules.mode() == null ? "" : rules.mode().name())
+                .put("defaultTeam", rules.defaultTeam == null ? "" : rules.defaultTeam.name)
+                .put("waveTeam", rules.waveTeam == null ? "" : rules.waveTeam.name)
+                .put("paused", Vars.state.isPaused());
+    }
+
     public Jval rulesJson() throws ApiException {
-        return call(() -> {
-            mindustry.game.Rules rules = Vars.state.rules;
-            return Jval.newObject()
-                    .put("infiniteResources", rules.infiniteResources)
-                    .put("waveTimer", rules.waveTimer)
-                    .put("waves", rules.waves)
-                    .put("waveSending", rules.waveSending)
-                    .put("airUseSpawns", rules.airUseSpawns)
-                    .put("wavesSpawnAtCores", rules.wavesSpawnAtCores)
-                    .put("attackMode", rules.attackMode)
-                    .put("randomWaveAI", rules.randomWaveAI)
-                    .put("unitCapVariable", rules.unitCapVariable)
-                    .put("hideSpawns", rules.hideSpawns)
-                    .put("waveSpacing", round2(rules.waveSpacing))
-                    .put("initialWaveSpacing", round2(rules.initialWaveSpacing))
-                    .put("winWave", rules.winWave)
-                    .put("unitCap", rules.unitCap)
-                    .put("disableUnitCap", rules.disableUnitCap)
-                    .put("buildCostMultiplier", round2(rules.buildCostMultiplier))
-                    .put("unitBuildSpeedMultiplier", round2(rules.unitBuildSpeedMultiplier))
-                    .put("unitMineSpeedMultiplier", round2(rules.unitMineSpeedMultiplier))
-                    .put("possessionAllowed", rules.possessionAllowed)
-                    .put("logicUnitControl", rules.logicUnitControl)
-                    .put("mode", rules.mode() == null ? "" : rules.mode().name())
-                    .put("defaultTeam", rules.defaultTeam == null ? "" : rules.defaultTeam.name)
-                    .put("waveTeam", rules.waveTeam == null ? "" : rules.waveTeam.name)
-                    .put("paused", Vars.state.isPaused());
-        });
+        return call(() -> rulesSnapshot());
     }
 
     // ------------------------------------------------------------------
@@ -2277,6 +2309,8 @@ public final class GameBridge {
                 return createDebugDamageBuilding(request);
             case "set_health":
                 return createDebugSetHealth(request);
+            case "set_rules":
+                return createSetRules(request);
             case "schematic_place":
                 return createSchematicPlace(request);
             default:
@@ -3366,6 +3400,110 @@ public final class GameBridge {
                     "Reconstructor upgrade is derived from its payload unit; insert a unit payload instead");
         }
         throw new ApiException(422, "not_factory", "Building is not a unit factory/assembler/reconstructor");
+    }
+
+    private static final Set<String> RULE_BOOLEANS = new HashSet<>(Arrays.asList(
+            "infiniteResources", "waveTimer", "waves", "waveSending", "airUseSpawns",
+            "wavesSpawnAtCores", "attackMode", "randomWaveAI", "unitCapVariable",
+            "hideSpawns", "disableUnitCap", "possessionAllowed"));
+    private static final Set<String> RULE_INTS = new HashSet<>(Arrays.asList("unitCap", "winWave"));
+    private static final Set<String> RULE_FLOATS = new HashSet<>(Arrays.asList(
+            "waveSpacing", "initialWaveSpacing", "buildCostMultiplier",
+            "unitBuildSpeedMultiplier", "unitMineSpeedMultiplier"));
+
+    private Jval createSetRules(Jval request) throws ApiException {
+        requireGame();
+        requireDebug();
+        if (request == null || !request.isObject()) {
+            throw new ApiException(400, "bad_request", "Request body must be an object");
+        }
+        Map<String, Boolean> booleans = new LinkedHashMap<>();
+        Map<String, Integer> ints = new LinkedHashMap<>();
+        Map<String, Float> floats = new LinkedHashMap<>();
+        Jval changed = Jval.newObject();
+        for (String key : request.asObject().keys()) {
+            if ("kind".equals(key)) continue;
+            Jval value = request.get(key);
+            if (RULE_BOOLEANS.contains(key)) {
+                if (value == null || !value.isBoolean()) {
+                    throw new ApiException(400, "invalid_rule_value", "Rule '" + key + "' must be boolean");
+                }
+                booleans.put(key, value.asBool());
+                changed.put(key, value.asBool());
+            } else if (RULE_INTS.contains(key)) {
+                if (value == null || !value.isNumber()) {
+                    throw new ApiException(400, "invalid_rule_value", "Rule '" + key + "' must be an integer");
+                }
+                int v = value.asInt();
+                if ("unitCap".equals(key) && (v < 1 || v > 10000)) {
+                    throw new ApiException(400, "invalid_rule_value", "unitCap must be between 1 and 10000");
+                }
+                if ("winWave".equals(key) && (v < 0 || v > 100000)) {
+                    throw new ApiException(400, "invalid_rule_value", "winWave must be between 0 and 100000");
+                }
+                ints.put(key, v);
+                changed.put(key, v);
+            } else if (RULE_FLOATS.contains(key)) {
+                if (value == null || !value.isNumber()) {
+                    throw new ApiException(400, "invalid_rule_value", "Rule '" + key + "' must be a number");
+                }
+                float v = value.asFloat();
+                if (!Float.isFinite(v) || v < 0f || v > 100000f) {
+                    throw new ApiException(400, "invalid_rule_value",
+                            "Rule '" + key + "' must be a finite number between 0 and 100000");
+                }
+                if (key.endsWith("Multiplier") && v > 100f) {
+                    throw new ApiException(400, "invalid_rule_value", key + " must be between 0 and 100");
+                }
+                floats.put(key, v);
+                changed.put(key, round2(v));
+            } else {
+                throw new ApiException(400, "unknown_rule", "Unknown or non-writable rule: " + key);
+            }
+        }
+        if (booleans.isEmpty() && ints.isEmpty() && floats.isEmpty()) {
+            throw new ApiException(400, "bad_request", "No writable rule fields provided");
+        }
+        mindustry.game.Rules rules = Vars.state.rules;
+        for (Map.Entry<String, Boolean> e : booleans.entrySet()) {
+            switch (e.getKey()) {
+                case "infiniteResources": rules.infiniteResources = e.getValue(); break;
+                case "waveTimer": rules.waveTimer = e.getValue(); break;
+                case "waves": rules.waves = e.getValue(); break;
+                case "waveSending": rules.waveSending = e.getValue(); break;
+                case "airUseSpawns": rules.airUseSpawns = e.getValue(); break;
+                case "wavesSpawnAtCores": rules.wavesSpawnAtCores = e.getValue(); break;
+                case "attackMode": rules.attackMode = e.getValue(); break;
+                case "randomWaveAI": rules.randomWaveAI = e.getValue(); break;
+                case "unitCapVariable": rules.unitCapVariable = e.getValue(); break;
+                case "hideSpawns": rules.hideSpawns = e.getValue(); break;
+                case "disableUnitCap": rules.disableUnitCap = e.getValue(); break;
+                case "possessionAllowed": rules.possessionAllowed = e.getValue(); break;
+                default: break;
+            }
+        }
+        for (Map.Entry<String, Integer> e : ints.entrySet()) {
+            switch (e.getKey()) {
+                case "unitCap": rules.unitCap = e.getValue(); break;
+                case "winWave": rules.winWave = e.getValue(); break;
+                default: break;
+            }
+        }
+        for (Map.Entry<String, Float> e : floats.entrySet()) {
+            switch (e.getKey()) {
+                case "waveSpacing": rules.waveSpacing = e.getValue(); break;
+                case "initialWaveSpacing": rules.initialWaveSpacing = e.getValue(); break;
+                case "buildCostMultiplier": rules.buildCostMultiplier = e.getValue(); break;
+                case "unitBuildSpeedMultiplier": rules.unitBuildSpeedMultiplier = e.getValue(); break;
+                case "unitMineSpeedMultiplier": rules.unitMineSpeedMultiplier = e.getValue(); break;
+                default: break;
+            }
+        }
+        addEvent("rules.updated", changed);
+        Jval data = Jval.newObject()
+                .put("changed", changed)
+                .put("rules", rulesSnapshot());
+        return finishDone("set_rules", request, data);
     }
 
     private Jval createDebugDamageBuilding(Jval request) throws ApiException {

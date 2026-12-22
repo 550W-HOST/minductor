@@ -152,10 +152,15 @@ minductor mcp --http --bind 127.0.0.1 --port 8765 --token my-secret --profile bu
 # 或独立二进制：minductor-mcp --http --port 8765 --token my-secret
 ```
 
-- 端点：`POST /mcp`（JSON-RPC 请求；`Accept: application/json` 返回 JSON，`Accept: text/event-stream` 或 `?stream=1` 返回 SSE `event: message` 流）、`GET /mcp`（SSE keepalive 流，可选 `?maxSeconds=N` 便于测试/自动断开）、`DELETE /mcp`（终止会话）、`GET /health`（就绪检查）。
+- 端点：`POST /mcp`（JSON-RPC 请求；`Accept: application/json` 返回 JSON，`Accept: text/event-stream` 或 `?stream=1` 返回 SSE `event: message` 流）、`GET /mcp`（SSE 流：keepalive + 服务端主动通知，可选 `?maxSeconds=N` 便于测试/自动断开）、`DELETE /mcp`（终止会话）、`GET /health`（就绪检查）。
 - 会话：`initialize` 响应返回 `Mcp-Session-Id` 头；后续请求需携带该头，缺失返回 400，未知/已终止会话返回 404；通知（`notifications/initialized`）返回 202。
 - 鉴权：设置 `--token` / `MINDUCTOR_MCP_TOKEN` 时要求 `Authorization: Bearer <token>`，失败返回 401 + `WWW-Authenticate: Bearer`；未设置 token 仅允许 loopback 绑定（非 loopback 无 token 会拒绝启动）。
-- profile/include/exclude/mode 过滤与 stdio 完全一致；支持 initialize/tools/list/tools/call/resources/list|read/prompts/list|get/ping。
+- profile/include/exclude/mode 过滤与 stdio 完全一致；支持 initialize/tools/list/tools/call/resources/list|read/subscribe|unsubscribe/prompts/list|get/ping。
+- **资源订阅（HTTP 会话）**：`initialize` 在 HTTP 下宣告 `capabilities.resources.subscribe=true`；`resources/subscribe` 支持 `minductor://events` 与 `minductor://state`（受当前 profile/include/exclude 工具权限约束）：
+  - 订阅 events 时后台消费 daemon `/v1/stream`，每个新事件向该会话 `GET /mcp` SSE 推送 `notifications/resources/updated {uri}` 和 `notifications/message` 摘要（logger `minductor.events`，含 seq/tick/type/summary）；断线指数退避重连。
+  - 订阅 state 时每秒轮询 `game.get_state` 并做变化检测，变化时推送 `notifications/resources/updated` 与 `notifications/message`（logger `minductor.state`）。
+  - 每个会话独立广播队列（容量 128）；慢客户端落后时收到 `notifications/resources/updated`（`reason:"lagged", skipped:N`）提示重新读取资源，不阻塞上游/其他会话；`resources/unsubscribe` 立即中止后台任务；`DELETE /mcp` 关闭会话并中止所有订阅任务/结束 SSE。
+  - stdio 模式不支持服务端主动资源订阅（`resources/subscribe` 返回 `-32601` 并提示需要 Streamable HTTP）。
 
 此外 MCP 提供资源与 prompt，便于 agent 直接获取上下文：
 
@@ -181,10 +186,10 @@ minductor mcp --http --bind 127.0.0.1 --port 8765 --token my-secret --profile bu
 | `action` | `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.stop`, `action.configure`, `action.withdraw`, `action.deposit`, `action.respawn`, `action.repair`, `action.research`, `action.set_factory_plan`, `action.possess`, `action.release`, `action.get`, `action.cancel`, `action.list` | 助手/建筑/经济/研究/工厂计划/附身操作队列 |
 | `military` | `military.attack`, `military.follow`, `military.command_units`, `military.set_stance` | 战斗、跟随与团队单位指挥 |
 | `logic` | `logic.list_processors`, `logic.get_processor`, `logic.set_code`, `logic.validate_mlog`, `logic.get_links`, `logic.set_links`, `logic.list_memories`, `logic.read_memory`, `logic.write_memory` | Mindustry Logic (mlog) 处理器、链接与 memory cell/bank |
-| `schematic` | `schematic.info`, `schematic.export`, `schematic.place` | `.msch` 解析、区域导出、队列/即时放置 |
+| `schematic` | `schematic.info`, `schematic.export`, `schematic.rotate`, `schematic.diff`, `schematic.place` | `.msch` 解析、区域导出、四向旋转、tile 级差异对比、队列/即时放置 |
 | `events` | `events.watch` | 事件批量拉取（支持游标与类型过滤） |
 | `view` | `view.render_map`, `view.get_frame` | 示意渲染；`view.get_frame` 在桌面 mod 抓取 framebuffer（PNG/JPEG/RGBA），headless 返回 501 unsupported |
-| `debug` | `debug.give`, `debug.spawn_unit`, `debug.damage_building`, `debug.set_health` | 调试/测试辅助（需服务端 `MINDUCTOR_ENABLE_DEBUG=1`） |
+| `debug` | `debug.give`, `debug.spawn_unit`, `debug.damage_building`, `debug.set_health`, `game.set_rules` | 调试/测试/admin 辅助（需服务端 `MINDUCTOR_ENABLE_DEBUG=1` 且属 admin profile；`game.set_rules` 更新白名单规则并返回 rules 快照） |
 
 Profile：
 
@@ -197,7 +202,7 @@ Profile：
 - `admin` = `full` + `debug`
 - 未指定 profile 时不过滤（全部工具）；未知 profile 返回 400。
 
-当前共 56 个工具；`debug` 类动作在 mod 侧默认关闭，只有启动服务器时设置 `MINDUCTOR_ENABLE_DEBUG=1` 才允许执行（工具仍可列出，调用返回 403 `debug_disabled`）。
+当前共 59 个工具；`debug` 类动作在 mod 侧默认关闭，只有启动服务器时设置 `MINDUCTOR_ENABLE_DEBUG=1` 才允许执行（工具仍可列出，调用返回 403 `debug_disabled`）。
 
 `include` / `exclude` 可匹配分类名、精确工具名或 `前缀.*`；过滤在 `/v1/tools` 与 `/v1/tools/call` 都会执行，拒绝返回 403 `tool_not_allowed`。
 
@@ -245,7 +250,7 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 | `MINDUCTOR_JAVA_HOME` / `MINDUCTOR_SERVER_JAR` / `MINDUCTOR_MOD_JAR` | 构建/启动脚本使用的工具链路径 |
 | `MINDUCTOR_MAP` / `MINDUCTOR_MODE` / `MINDUCTOR_PORT` / `MINDUCTOR_BIND` | `start-server.sh` 的服务器参数 |
 | `MINDUCTOR_GAME_PORT` | 可选 Mindustry 游戏端口（用于多实例/集成测试，如 6568） |
-| `MINDUCTOR_ENABLE_DEBUG` | 设为 `1` 启用 mod 侧 `debug.give`/`debug.spawn_unit`/`debug.damage_building`/`debug.set_health` 与 `schematic.place instant`（默认关闭） |
+| `MINDUCTOR_ENABLE_DEBUG` | 设为 `1` 启用 mod 侧 `debug.give`/`debug.spawn_unit`/`debug.damage_building`/`debug.set_health`/`game.set_rules` 与 `schematic.place instant`（默认关闭） |
 | `MINDUCTOR_MCP_TOKEN` | MCP Streamable HTTP 的 Bearer token（也可用 `--token`；未设置时仅允许 loopback） |
 | `MINDUCTOR_INSTALL_DIR` | `scripts/install.sh` 的二进制安装目录（默认 `~/.local/bin`） |
 | `MINDUCTOR_TOOLCHAIN_HOME` / `MINDUCTOR_INTEGRATION_DIR` | `scripts/integration.sh` 的工具链根目录 / 隔离运行目录（默认 `.minductor/integration`） |
@@ -255,14 +260,14 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 当前已完成：
 
 - Java 17 mod（真实 Mindustry v160.8 headless 验证）：HTTP 查询、动作队列（移动/建造/拆除/采矿/攻击/跟随/配置/存取/指挥/复活/修复/研究/工厂计划/放置 schematic）、事件流、mlog 校验/加载、memory cell 读写、科技树/波次/规则查询、debug 动作（give/spawn_unit/damage_building/set_health）、桌面 framebuffer 抓帧代码路径与 discovery；
-- Rust daemon：**56 个工具**注册/搜索/profile/include/exclude、daemon 事件 hub（ring buffer + 多订阅 fan-out + sessionId/重连/游标/回放/心跳）、示意渲染、`view.get_frame` 桌面帧解析；
+- Rust daemon：**59 个工具**注册/搜索/profile/include/exclude、daemon 事件 hub（ring buffer + 多订阅 fan-out + sessionId/重连/游标/回放/心跳）、示意渲染、`view.get_frame` 桌面帧解析、schematic 旋转/差异、白名单 `game.set_rules`；
 - Rust CLI：daemon/status/doctor/api/state/view/mcp/up/down + **TUI 调试控制台（键盘 + 鼠标）**；
-- MCP server：stdio 与 **Streamable HTTP** 双传输、search/hybrid/direct 三种模式、JSON-RPC 2.0、会话/SSE/Bearer 鉴权、资源（guide/tools/state/events）与 `mindustry_task` prompt；
+- MCP server：stdio 与 **Streamable HTTP** 双传输、search/hybrid/direct 三种模式、JSON-RPC 2.0、会话/SSE/Bearer 鉴权、HTTP 资源订阅主动推送（events/state）、资源（guide/tools/state/events）与 `mindustry_task` prompt；
 - 脚本：bootstrap / start-server / stop-server / smoke / **integration（隔离端到端）** / install（release 安装）；`.github/workflows/ci.yml`；
 - 渲染：确定性 PNG/SVG/ASCII 与单元测试；
-- 测试：Rust 单元测试（daemon hub/frame + MCP HTTP + render + TUI）+ `scripts/integration.sh` 真实游戏端到端 24 项（写动作、repair/research/factory、possess/release、logic links、mlog、memory、schematic、debug、事件 hub 多订阅/心跳、MCP stdio + Streamable HTTP、TUI PTY）。
+- 测试：Rust 单元测试（daemon hub/frame/schematic diff + MCP HTTP/subscriptions + render + TUI）+ `scripts/integration.sh` 真实游戏端到端 25 项（写动作、repair/research/factory、possess/release、logic links、mlog、memory、schematic rotate/diff、game.set_rules、debug、事件 hub 多订阅/心跳、MCP stdio + Streamable HTTP + 资源订阅推送、TUI PTY）。
 
-后续方向：桌面真机帧捕获验证、多游戏会话路由、工厂队列细粒度操作、状态增量订阅、蓝图差异对比与动作编排器。
+后续方向：桌面真机帧捕获验证、多游戏会话路由、工厂队列细粒度操作、状态增量订阅、动作编排器。
 
 ## 开发与测试
 

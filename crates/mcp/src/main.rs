@@ -2,7 +2,10 @@ use clap::Parser;
 use minductor_mcp::{run, McpOptions};
 
 #[derive(Parser)]
-#[command(name = "minductor-mcp", about = "Minductor MCP stdio server")]
+#[command(
+    name = "minductor-mcp",
+    about = "Minductor MCP server (stdio or Streamable HTTP)"
+)]
 struct Cli {
     #[command(flatten)]
     opts: McpOptions,

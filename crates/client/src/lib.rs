@@ -357,6 +357,17 @@ impl ModClient {
         )
         .await
     }
+    pub async fn schematic_rotate(
+        &self,
+        base64: &str,
+        rotation: i64,
+    ) -> Result<Value, ClientError> {
+        self.post(
+            "/v1/schematics/rotate",
+            Some(&json!({"base64": base64, "rotation": rotation})),
+        )
+        .await
+    }
     pub async fn schematic_export(
         &self,
         x: i32,

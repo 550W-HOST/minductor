@@ -7,14 +7,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Args;
+use futures_util::StreamExt;
 use minductor_client::{ensure_daemon, ClientError, DaemonClient};
 use minductor_protocol::{ToolCallRequest, ToolResult, ToolSpec};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 #[derive(Debug, Clone, Args)]
 pub struct McpOptions {
@@ -75,7 +77,7 @@ const HOT_TOOLS: &[&str] = &[
 
 const GUIDE: &str = r#"# Minductor usage guide
 
-Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (56 in the current build).
+Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (59 in the current build).
 
 ## How to call tools
 
@@ -101,9 +103,11 @@ The canonical tool name is `<category>.<action>` (for example `world.query_area`
 - mlog: `logic.validate_mlog` checks code; `logic.list_processors` / `logic.get_processor` / `logic.set_code` inspect and program logic processor buildings; `logic.get_links` / `logic.set_links` inspect or replace a processor's links (target buildings must be within range; linkMap is rebuilt).
 - Schematics: `schematic.export` turns an area into base64 `.msch`; `schematic.info` decodes it; `schematic.place` places it (top-left x,y; default queues BuildPlans for the assistant, `instant: true` requires the server to be started with `MINDUCTOR_ENABLE_DEBUG=1`).
 - Economy: `action.withdraw` / `action.deposit` transfer items between a building (default team core) and the assistant; `action.configure` sets sorter/switch configs.
+- Schematics: `schematic.rotate` rotates a base64 schematic by 0..3 quarter turns (returns new base64 + info/tiles); `schematic.diff` compares two schematics tile-by-tile (added/missing/changed block/rotation/config + dimension changes).
 - Repair/research/factories: `action.repair` heals a damaged friendly building via the assistant's native healing; `action.research` checks tech prerequisites/costs (waived in sandbox/infinite resources) and unlocks content; `action.set_factory_plan` selects a UnitFactory/UnitAssembler plan; `entity.get_building` includes enriched power/status/factory queue fields.
 - Military: `military.attack` targets a unit/building/position; `military.follow` follows a unit; `military.command_units` commands team units (move/stop/repair/rebuild/mine/assist); `military.set_stance` sets stance.
 - Debug tools (`debug.give`, `debug.spawn_unit`, `debug.damage_building`, `debug.set_health`, instant schematic placement) are disabled by default and require the headless server to have `MINDUCTOR_ENABLE_DEBUG=1`; otherwise they return 403 `debug_disabled`.
+- `game.set_rules` (admin/debug profile + `MINDUCTOR_ENABLE_DEBUG=1`) updates whitelisted rules (infiniteResources, waveTimer, waves, waveSending, airUseSpawns, wavesSpawnAtCores, attackMode, randomWaveAI, unitCapVariable, hideSpawns, disableUnitCap, possessionAllowed, unitCap, winWave, waveSpacing, initialWaveSpacing, buildCostMultiplier, unitBuildSpeedMultiplier, unitMineSpeedMultiplier) with type/range validation and returns the updated rules snapshot.
 - `view.get_frame` captures the desktop framebuffer as PNG/JPEG/RGBA via the desktop mod; headless servers return 501 unsupported (use `view.render_map` instead).
 
 ## Profiles and modes
@@ -112,7 +116,9 @@ MCP launch arguments pick a profile (`--profile core|builder|commander|logic|vis
 
 ## MCP transports
 
-The server exposes the same tool/resource/profile surface over newline-delimited JSON-RPC on stdio (default) or Streamable HTTP with `minductor mcp --http --bind 127.0.0.1 --port 8765 [--token TOKEN]`. HTTP uses `POST /mcp` (JSON or SSE via Accept/`?stream=1`), `GET /mcp` (SSE keepalive, optional `?maxSeconds=N`), `DELETE /mcp` (terminate session), `Mcp-Session-Id` session headers, optional Bearer auth (`--token`/`MINDUCTOR_MCP_TOKEN`), and `GET /health`.
+The server exposes the same tool/resource/profile surface over newline-delimited JSON-RPC on stdio (default) or Streamable HTTP with `minductor mcp --http --bind 127.0.0.1 --port 8765 [--token TOKEN]`. HTTP uses `POST /mcp` (JSON or SSE via Accept/`?stream=1`), `GET /mcp` (SSE keepalive + server-initiated notifications, optional `?maxSeconds=N`), `DELETE /mcp` (terminate session), `Mcp-Session-Id` session headers, optional Bearer auth (`--token`/`MINDUCTOR_MCP_TOKEN`), and `GET /health`.
+
+Over HTTP, `initialize` advertises `resources.subscribe=true`; `resources/subscribe` / `resources/unsubscribe` support `minductor://events` (consumes daemon `/v1/stream`, emits `notifications/resources/updated` + `notifications/message` per event) and `minductor://state` (1s poll + change detection). Slow clients get a `lagged` updated notice instead of blocking; unsubscribing aborts the task and session DELETE closes the SSE stream. stdio mode does not support server-initiated subscriptions (`resources/subscribe` returns -32601).
 
 ## TUI (for humans)
 
@@ -349,7 +355,11 @@ impl Server {
         })
     }
 
-    async fn read_live_tool(&self, name: &str, args: Value) -> Result<String, String> {
+    fn tool_allowed(&self, name: &str) -> bool {
+        self.tools.iter().any(|t| t.name == name)
+    }
+
+    async fn call_live_tool_result(&self, name: &str, args: Value) -> Result<ToolResult, String> {
         let req = ToolCallRequest {
             name: name.to_string(),
             args,
@@ -357,11 +367,14 @@ impl Server {
             include: Some(self.include.clone()),
             exclude: Some(self.exclude.clone()),
         };
-        let result = self
-            .daemon
+        self.daemon
             .tool_call(&req)
             .await
-            .map_err(|e| client_error_text(&e))?;
+            .map_err(|e| client_error_text(&e))
+    }
+
+    async fn read_live_tool(&self, name: &str, args: Value) -> Result<String, String> {
+        let result = self.call_live_tool_result(name, args).await?;
         let mut text = result.text;
         if !result.data.is_null() && result.data != json!({}) {
             if !text.is_empty() {
@@ -517,7 +530,11 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-async fn handle_message(server: &Server, msg: &Value) -> Option<Value> {
+async fn handle_message(
+    server: &Server,
+    msg: &Value,
+    subscriptions_supported: bool,
+) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     // Notifications have no id; ignore them.
@@ -539,7 +556,7 @@ async fn handle_message(server: &Server, msg: &Value) -> Option<Value> {
                     "protocolVersion": protocol,
                     "capabilities": {
                         "tools": {"listChanged": false},
-                        "resources": {"subscribe": false, "listChanged": false},
+                        "resources": {"subscribe": subscriptions_supported, "listChanged": false},
                         "prompts": {"listChanged": false}
                     },
                     "serverInfo": {"name": server.opts.name, "version": "0.1.0"},
@@ -561,6 +578,21 @@ async fn handle_message(server: &Server, msg: &Value) -> Option<Value> {
             match server.call_tool(name, &args).await {
                 Ok(result) => Some(rpc_result(id, result)),
                 Err(text) => Some(rpc_result(id, text_result(text, true))),
+            }
+        }
+        "resources/subscribe" | "resources/unsubscribe" => {
+            if subscriptions_supported {
+                Some(rpc_error(
+                    id,
+                    -32600,
+                    "Resource subscriptions are handled by the Streamable HTTP transport",
+                ))
+            } else {
+                Some(rpc_error(
+                    id,
+                    -32601,
+                    "Resource subscriptions require the Streamable HTTP transport in this build",
+                ))
             }
         }
         "resources/list" => Some(rpc_result(id, Server::resource_list())),
@@ -657,10 +689,89 @@ pub async fn run(opts: McpOptions) -> anyhow::Result<()> {
 // MCP Streamable HTTP transport (minimal spec implementation)
 // ---------------------------------------------------------------------------
 
+struct HttpSession {
+    last_used: Mutex<Instant>,
+    notifier: broadcast::Sender<Value>,
+    subscriptions: Mutex<HashSet<String>>,
+    tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    closed: AtomicBool,
+}
+
+impl HttpSession {
+    fn new() -> Arc<Self> {
+        let (notifier, _rx) = broadcast::channel(128);
+        Arc::new(Self {
+            last_used: Mutex::new(Instant::now()),
+            notifier,
+            subscriptions: Mutex::new(HashSet::new()),
+            tasks: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
+    }
+
+    fn idle_since(&self) -> Instant {
+        *self.last_used.lock().unwrap()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn notify(&self, value: Value) {
+        let _ = self.notifier.send(value);
+    }
+
+    fn is_subscribed(&self, uri: &str) -> bool {
+        self.subscriptions.lock().unwrap().contains(uri)
+    }
+
+    fn subscribe(&self, uri: &str) -> bool {
+        self.subscriptions.lock().unwrap().insert(uri.to_string())
+    }
+
+    fn unsubscribe(&self, uri: &str) -> bool {
+        let removed = self.subscriptions.lock().unwrap().remove(uri);
+        if let Some(handle) = self.tasks.lock().unwrap().remove(uri) {
+            handle.abort();
+        }
+        removed
+    }
+
+    fn register_task(&self, uri: &str, handle: tokio::task::JoinHandle<()>) {
+        if let Some(old) = self.tasks.lock().unwrap().insert(uri.to_string(), handle) {
+            old.abort();
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let handles: Vec<_> = self
+            .tasks
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect();
+        for handle in handles {
+            handle.abort();
+        }
+        self.subscriptions.lock().unwrap().clear();
+        self.notify(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/minductor/session_closed",
+            "params": {}
+        }));
+    }
+}
+
 struct HttpState {
     server: Arc<Server>,
     token: Option<String>,
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Mutex<HashMap<String, Arc<HttpSession>>>,
 }
 
 fn new_session_id() -> String {
@@ -746,23 +857,28 @@ fn http_json(status: StatusCode, value: &Value, session: Option<&str>) -> Respon
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn http_sse_value(status: StatusCode, value: &Value, session: Option<&str>) -> Response {
-    let data = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-    let body = format!("event: message\ndata: {data}\n\n");
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("mcp-session-id", session.unwrap_or_default());
-    if session.is_none() {
-        builder = Response::builder()
-            .status(status)
+fn respond_rpc(
+    resp: &Value,
+    session_id: Option<&str>,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Response {
+    if wants_sse(headers, query.get("stream")) {
+        let data = serde_json::to_string(resp).unwrap_or_else(|_| "{}".to_string());
+        let body = format!("event: message\ndata: {data}\n\n");
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
             .header(header::CACHE_CONTROL, "no-cache");
+        if let Some(sid) = session_id {
+            builder = builder.header("mcp-session-id", sid);
+        }
+        builder
+            .body(axum::body::Body::from(body))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else {
+        http_json(StatusCode::OK, resp, session_id)
     }
-    builder
-        .body(axum::body::Body::from(body))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn http_text(status: StatusCode, text: &str) -> Response {
@@ -777,19 +893,166 @@ fn rpc_http_error(status: StatusCode, code: i64, message: &str) -> Response {
     )
 }
 
-fn session_valid(state: &HttpState, sid: &str) -> bool {
-    let sessions = state.sessions.lock().unwrap();
-    sessions.contains_key(sid)
+fn get_session(state: &HttpState, sid: &str) -> Option<Arc<HttpSession>> {
+    state.sessions.lock().unwrap().get(sid).cloned()
 }
 
-fn touch_session(state: &HttpState, sid: &str) {
+fn prune_sessions(state: &HttpState) {
     let mut sessions = state.sessions.lock().unwrap();
-    if let Some(last) = sessions.get_mut(sid) {
-        *last = Instant::now();
-        // Opportunistically prune sessions idle for > 2 hours.
-        let cutoff = Instant::now() - Duration::from_secs(2 * 60 * 60);
-        sessions.retain(|_, t| *t >= cutoff);
+    let cutoff = Instant::now() - Duration::from_secs(2 * 60 * 60);
+    sessions.retain(|_, session| session.idle_since() >= cutoff && !session.is_closed());
+}
+
+fn subscription_tool_for_uri(uri: &str) -> Option<&'static str> {
+    match uri {
+        "minductor://events" => Some("events.watch"),
+        "minductor://state" => Some("game.get_state"),
+        _ => None,
     }
+}
+
+fn resources_updated_notification(uri: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/resources/updated",
+        "params": {"uri": uri}
+    })
+}
+
+fn message_notification(logger: &str, data: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {"level": "info", "logger": logger, "data": data}
+    })
+}
+
+fn truncate_json(value: &Value, max: usize) -> String {
+    let s = serde_json::to_string(value).unwrap_or_default();
+    if s.chars().count() <= max {
+        s
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn state_fingerprint(state: &Value) -> String {
+    serde_json::to_string(state).unwrap_or_default()
+}
+
+fn state_notification_summary(state: &Value) -> Value {
+    json!({
+        "uri": "minductor://state",
+        "inGame": state.get("inGame").cloned().unwrap_or(Value::Bool(false)),
+        "map": state.pointer("/map/name").cloned().unwrap_or(Value::Null),
+        "tick": state.get("tick").cloned().unwrap_or(Value::Null),
+        "wave": state.get("wave").cloned().unwrap_or(Value::Null),
+        "paused": state.get("paused").cloned().unwrap_or(Value::Null),
+        "assistantId": state.pointer("/assistant/id").cloned().unwrap_or(Value::Null),
+    })
+}
+
+async fn events_subscription_loop(server: Arc<Server>, session: Arc<HttpSession>, uri: String) {
+    let mut since: i64 = -1;
+    let mut backoff_ms: u64 = 500;
+    loop {
+        if session.is_closed() || !session.is_subscribed(&uri) {
+            return;
+        }
+        if let Ok(resp) = server.daemon.open_stream(since, "", 10000, 0).await {
+            backoff_ms = 500;
+            let mut stream = resp.bytes_stream();
+            let mut buf: Vec<u8> = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                if session.is_closed() || !session.is_subscribed(&uri) {
+                    return;
+                }
+                let Ok(bytes) = chunk else { break };
+                buf.extend_from_slice(&bytes);
+                while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let text = String::from_utf8_lossy(&line);
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
+                        let typ = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if typ == "heartbeat" {
+                            continue;
+                        }
+                        if let Some(seq) = event.get("seq").and_then(|v| v.as_i64()) {
+                            since = since.max(seq);
+                        }
+                        session.notify(resources_updated_notification(&uri));
+                        let summary = json!({
+                            "uri": uri,
+                            "seq": event.get("seq").cloned().unwrap_or(Value::Null),
+                            "tick": event.get("tick").cloned().unwrap_or(Value::Null),
+                            "type": typ,
+                            "summary": truncate_json(
+                                &event.get("data").cloned().unwrap_or(Value::Null),
+                                200
+                            ),
+                        });
+                        session.notify(message_notification("minductor.events", summary));
+                    }
+                }
+            }
+        }
+        if session.is_closed() || !session.is_subscribed(&uri) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        backoff_ms = (backoff_ms * 2).min(5000);
+    }
+}
+
+async fn state_subscription_loop(server: Arc<Server>, session: Arc<HttpSession>, uri: String) {
+    let mut last: Option<String> = None;
+    loop {
+        if session.is_closed() || !session.is_subscribed(&uri) {
+            return;
+        }
+        match server
+            .call_live_tool_result("game.get_state", json!({}))
+            .await
+        {
+            Ok(result) => {
+                let fingerprint = state_fingerprint(&result.data);
+                if let Some(previous) = &last {
+                    if previous != &fingerprint {
+                        session.notify(resources_updated_notification(&uri));
+                        session.notify(message_notification(
+                            "minductor.state",
+                            state_notification_summary(&result.data),
+                        ));
+                    }
+                }
+                last = Some(fingerprint);
+            }
+            Err(_) => {
+                last = None;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
+}
+
+fn spawn_subscription_task(
+    server: Arc<Server>,
+    session: Arc<HttpSession>,
+    uri: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        match uri.as_str() {
+            "minductor://events" => events_subscription_loop(server, session, uri).await,
+            "minductor://state" => state_subscription_loop(server, session, uri).await,
+            _ => {}
+        }
+    })
 }
 
 async fn http_health(State(state): State<Arc<HttpState>>) -> Response {
@@ -832,13 +1095,17 @@ async fn http_post(
     let is_initialize = method == "initialize";
     let session_header = header_session(&headers);
 
+    let session: Option<Arc<HttpSession>>;
     let sid = if is_initialize {
         let sid = new_session_id();
+        prune_sessions(&state);
+        let new_session = HttpSession::new();
         state
             .sessions
             .lock()
             .unwrap()
-            .insert(sid.clone(), Instant::now());
+            .insert(sid.clone(), new_session.clone());
+        session = Some(new_session);
         Some(sid)
     } else {
         let Some(sid) = session_header else {
@@ -848,20 +1115,20 @@ async fn http_post(
                 "Missing Mcp-Session-Id header; initialize first",
             );
         };
-        if !session_valid(&state, &sid) {
+        let Some(existing) = get_session(&state, &sid) else {
             return rpc_http_error(
                 StatusCode::NOT_FOUND,
                 -32001,
                 "Unknown or terminated MCP session; initialize again",
             );
-        }
-        touch_session(&state, &sid);
+        };
+        existing.touch();
+        session = Some(existing);
         Some(sid)
     };
     let sid_ref = sid.as_deref();
 
     if !has_id {
-        // Notifications (e.g. notifications/initialized) are acknowledged with 202.
         if method.starts_with("notifications/") {
             let mut builder = Response::builder().status(StatusCode::ACCEPTED);
             if let Some(sid) = sid_ref {
@@ -874,32 +1141,51 @@ async fn http_post(
         return rpc_http_error(StatusCode::ACCEPTED, -32600, "Notification without method");
     }
 
-    let Some(resp) = handle_message(&state.server, &msg).await else {
+    if method == "resources/subscribe" || method == "resources/unsubscribe" {
+        let Some(sess) = session.as_ref() else {
+            return rpc_http_error(StatusCode::INTERNAL_SERVER_ERROR, -32603, "Missing session");
+        };
+        let uri = msg
+            .get("params")
+            .and_then(|p| p.get("uri"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(tool_name) = subscription_tool_for_uri(&uri) else {
+            let resp = rpc_error(
+                msg.get("id").cloned().unwrap_or(Value::Null),
+                -32602,
+                &format!("Unknown or unsupported resource subscription: {uri}"),
+            );
+            return respond_rpc(&resp, sid_ref, &headers, &query);
+        };
+        if !state.server.tool_allowed(tool_name) {
+            let resp = rpc_error(
+                msg.get("id").cloned().unwrap_or(Value::Null),
+                -32003,
+                &format!(
+                    "Tool '{tool_name}' for resource '{uri}' is not allowed by the active profile/filter"
+                ),
+            );
+            return respond_rpc(&resp, sid_ref, &headers, &query);
+        }
+        if method == "resources/subscribe" {
+            if sess.subscribe(&uri) {
+                let handle =
+                    spawn_subscription_task(state.server.clone(), sess.clone(), uri.clone());
+                sess.register_task(&uri, handle);
+            }
+        } else {
+            sess.unsubscribe(&uri);
+        }
+        let resp = rpc_result(msg.get("id").cloned().unwrap_or(Value::Null), json!({}));
+        return respond_rpc(&resp, sid_ref, &headers, &query);
+    }
+
+    let Some(resp) = handle_message(&state.server, &msg, true).await else {
         return http_text(StatusCode::ACCEPTED, "");
     };
-    let sse = wants_sse(&headers, query.get("stream"));
-    if is_initialize {
-        // Expose the session header on SSE initialize responses too.
-        if sse {
-            let data = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-            let sse_body = format!("event: message\ndata: {data}\n\n");
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/event-stream")
-                .header(header::CACHE_CONTROL, "no-cache");
-            if let Some(sid) = sid_ref {
-                builder = builder.header("mcp-session-id", sid);
-            }
-            return builder
-                .body(axum::body::Body::from(sse_body))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        }
-    }
-    if sse {
-        http_sse_value(StatusCode::OK, &resp, sid_ref)
-    } else {
-        http_json(StatusCode::OK, &resp, sid_ref)
-    }
+    respond_rpc(&resp, sid_ref, &headers, &query)
 }
 
 async fn http_get(
@@ -917,20 +1203,22 @@ async fn http_get(
             "Missing Mcp-Session-Id header; initialize first",
         );
     };
-    if !session_valid(&state, &sid) {
+    let Some(session) = get_session(&state, &sid) else {
         return rpc_http_error(
             StatusCode::NOT_FOUND,
             -32001,
             "Unknown or terminated MCP session; initialize again",
         );
-    }
-    touch_session(&state, &sid);
+    };
+    session.touch();
     let max_seconds = query
         .get("maxSeconds")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0)
         .min(300);
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let mut notif_rx = session.notifier.subscribe();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    let session_task = session.clone();
     tokio::spawn(async move {
         if tx
             .send(Ok(Bytes::from_static(b": connected\n\n")))
@@ -940,8 +1228,12 @@ async fn http_get(
             return;
         }
         let started = Instant::now();
+        let mut last_write = Instant::now();
         let interval = Duration::from_secs(10);
         loop {
+            if session_task.is_closed() {
+                break;
+            }
             if max_seconds > 0 && started.elapsed() >= Duration::from_secs(max_seconds) {
                 break;
             }
@@ -953,12 +1245,58 @@ async fn http_get(
                 break;
             }
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {
-                    if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
-                        break;
+                msg = notif_rx.recv() => {
+                    match msg {
+                        Ok(value) => {
+                            if session_task.is_closed() {
+                                break;
+                            }
+                            let data = serde_json::to_string(&value).unwrap_or_default();
+                            let line = format!("event: message\ndata: {data}\n\n");
+                            if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                                break;
+                            }
+                            last_write = Instant::now();
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let uris: Vec<String> = session_task
+                                .subscriptions
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .cloned()
+                                .collect();
+                            for uri in uris {
+                                let ntf = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/resources/updated",
+                                    "params": {"uri": uri, "reason": "lagged", "skipped": skipped}
+                                });
+                                let data = serde_json::to_string(&ntf).unwrap_or_default();
+                                let line = format!("event: message\ndata: {data}\n\n");
+                                if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                                    return;
+                                }
+                            }
+                            last_write = Instant::now();
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                _ = tx.closed() => break,
+                _ = tokio::time::sleep(wait) => {
+                    if session_task.is_closed() {
+                        break;
+                    }
+                    if max_seconds > 0 && started.elapsed() >= Duration::from_secs(max_seconds) {
+                        break;
+                    }
+                    if last_write.elapsed() >= interval {
+                        if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                            break;
+                        }
+                        last_write = Instant::now();
+                    }
+                }
             }
         }
     });
@@ -986,7 +1324,8 @@ async fn http_delete(State(state): State<Arc<HttpState>>, headers: HeaderMap) ->
         );
     };
     let removed = state.sessions.lock().unwrap().remove(&sid);
-    if removed.is_some() {
+    if let Some(session) = removed {
+        session.close();
         StatusCode::NO_CONTENT.into_response()
     } else {
         rpc_http_error(
@@ -1078,7 +1417,7 @@ pub async fn run_stdio(opts: McpOptions) -> anyhow::Result<()> {
         if let Some(arr) = msg.as_array() {
             let mut out = Vec::new();
             for item in arr {
-                if let Some(resp) = handle_message(&server, item).await {
+                if let Some(resp) = handle_message(&server, item, false).await {
                     out.push(resp);
                 }
             }
@@ -1090,7 +1429,7 @@ pub async fn run_stdio(opts: McpOptions) -> anyhow::Result<()> {
             }
             continue;
         }
-        if let Some(resp) = handle_message(&server, &msg).await {
+        if let Some(resp) = handle_message(&server, &msg, false).await {
             stdout.write_all(format!("{}\n", resp).as_bytes()).await?;
             stdout.flush().await?;
         }
@@ -1132,6 +1471,63 @@ mod tests {
         assert!(wants_sse(&headers, None));
         assert!(wants_sse(&headers, Some(&"1".to_string())));
         assert!(!wants_sse(&headers, Some(&"0".to_string())));
+    }
+
+    #[test]
+    fn subscription_uri_mapping_and_notification_shapes() {
+        assert_eq!(
+            subscription_tool_for_uri("minductor://events"),
+            Some("events.watch")
+        );
+        assert_eq!(
+            subscription_tool_for_uri("minductor://state"),
+            Some("game.get_state")
+        );
+        assert_eq!(subscription_tool_for_uri("minductor://guide"), None);
+        let updated = resources_updated_notification("minductor://events");
+        assert_eq!(updated["method"], "notifications/resources/updated");
+        assert_eq!(updated["params"]["uri"], "minductor://events");
+        let msg = message_notification("minductor.events", json!({"seq": 1, "type": "op.created"}));
+        assert_eq!(msg["method"], "notifications/message");
+        assert_eq!(msg["params"]["logger"], "minductor.events");
+    }
+
+    #[test]
+    fn state_fingerprint_detects_changes() {
+        let a = json!({"tick": 1, "inGame": true, "resources": {"copper": 10}});
+        let b = json!({"tick": 1, "inGame": true, "resources": {"copper": 11}});
+        let c = json!({"tick": 2, "inGame": true, "resources": {"copper": 11}});
+        assert_ne!(state_fingerprint(&a), state_fingerprint(&b));
+        assert_ne!(state_fingerprint(&b), state_fingerprint(&c));
+        let summary = state_notification_summary(&b);
+        assert_eq!(summary["uri"], "minductor://state");
+        assert_eq!(summary["tick"], 1);
+    }
+
+    #[tokio::test]
+    async fn http_session_subscription_notify_unsubscribe_and_close() {
+        let session = HttpSession::new();
+        let mut rx = session.notifier.subscribe();
+        assert!(session.subscribe("minductor://events"));
+        assert!(session.is_subscribed("minductor://events"));
+        session.notify(resources_updated_notification("minductor://events"));
+        let got = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .expect("notification timeout")
+            .expect("notification channel closed");
+        assert_eq!(got["method"], "notifications/resources/updated");
+        assert!(session.unsubscribe("minductor://events"));
+        assert!(!session.is_subscribed("minductor://events"));
+        session.notify(json!({"method": "test.after_close"}));
+        session.close();
+        assert!(session.is_closed());
+        let mut saw_closed_notice = false;
+        while let Ok(value) = rx.try_recv() {
+            if value["method"] == "notifications/minductor/session_closed" {
+                saw_closed_notice = true;
+            }
+        }
+        assert!(saw_closed_notice);
     }
 
     #[test]
