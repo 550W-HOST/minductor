@@ -1,0 +1,30 @@
+{
+  "name": "@550w-host/minductor-mcp",
+  "version": "0.1.0",
+  "description": "Mindustry agent control plane MCP server (stdio and Streamable HTTP) with bundled native daemon binaries",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/550W-HOST/minductor.git"
+  },
+  "homepage": "https://github.com/550W-HOST/minductor",
+  "bugs": {
+    "url": "https://github.com/550W-HOST/minductor/issues"
+  },
+  "bin": {
+    "minductor-mcp": "bin/minductor-mcp.js"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@550w-host/minductor-mcp-linux-x64": "0.1.0",
+    "@550w-host/minductor-mcp-linux-arm64": "0.1.0",
+    "@550w-host/minductor-mcp-darwin-x64": "0.1.0",
+    "@550w-host/minductor-mcp-darwin-arm64": "0.1.0",
+    "@550w-host/minductor-mcp-win32-x64": "0.1.0"
+  }
+}

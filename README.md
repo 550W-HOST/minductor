@@ -121,7 +121,33 @@ TUI 面向人类调试与测试：实时显示 daemon/mod 状态、header 摘要
 
 ### 6. MCP stdio server 配置
 
-CLI 提供子命令 `minductor mcp`，也提供独立二进制 `minductor-mcp`。典型 MCP 客户端配置：
+CLI 提供子命令 `minductor mcp`，也提供独立二进制 `minductor-mcp`。也可以通过 npm 免手动编译安装 MCP server（自动按平台安装 `minductor-mcp`、`minductord` 与 `minductor-mod.jar`）：
+
+```bash
+# 直接作为 MCP 客户端 command（推荐）
+npx -y @550w-host/minductor-mcp --profile builder --mode hybrid
+
+# 或全局安装
+npm install -g @550w-host/minductor-mcp
+minductor-mcp --profile builder --mode hybrid
+```
+
+npx / 全局安装的 MCP 客户端配置：
+
+```json
+{
+  "mcpServers": {
+    "minductor": {
+      "command": "npx",
+      "args": ["-y", "@550w-host/minductor-mcp", "--profile", "builder", "--mode", "hybrid"]
+    }
+  }
+}
+```
+
+支持平台 optional 原生包：`linux-x64`、`linux-arm64`、`darwin-x64`、`darwin-arm64`、`win32-x64`。npm 包启动器会自动查找同包 `minductord` 并在需要时拉起 daemon；`node .../bin/minductor-mcp.js --print-mod-jar` 输出内置 mod jar 路径（供复制到 Mindustry server 的 `mods/` 目录）。本地打包/冒烟脚本：`scripts/npm-pack.sh && scripts/npm-smoke.sh`；发布由 `.github/workflows/release.yml` 在 `v*` tag 或手动 `publish=true` 时构建五平台原生包 + 发布 npm + GitHub Release（需配置 `NPM_TOKEN` secret 与 npm `@550w-host` scope 权限）。
+
+从源码安装的典型 MCP 客户端配置：
 
 ```json
 {
@@ -263,6 +289,7 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 | `MINDUCTOR_BRIDGE_REFRESH_MS` | 多 bridge 热扫描周期（默认 1000ms，clamp 200..60000） |
 | `MINDUCTOR_DEV_DIR` | 开发期状态目录（默认 `./.minductor`） |
 | `MINDUCTOR_JAVA_HOME` / `MINDUCTOR_SERVER_JAR` / `MINDUCTOR_MOD_JAR` | 构建/启动脚本使用的工具链路径 |
+| `MINDUCTOR_MCP_BIN` | npm 启动器跳过平台原生包，直接执行指定的 `minductor-mcp` 二进制 |
 | `MINDUCTOR_MAP` / `MINDUCTOR_MODE` / `MINDUCTOR_PORT` / `MINDUCTOR_BIND` | `start-server.sh` 的服务器参数 |
 | `MINDUCTOR_GAME_PORT` | 可选 Mindustry 游戏端口（用于多实例/集成测试，如 6568） |
 | `MINDUCTOR_ENABLE_DEBUG` | 设为 `1` 启用 mod 侧 `debug.give`/`debug.spawn_unit`/`debug.damage_building`/`debug.set_health`/`game.set_rules` 与 `schematic.place instant`（默认关闭） |
@@ -280,6 +307,7 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 - MCP server：stdio 与 **Streamable HTTP** 双传输、search/hybrid/direct 三种模式、JSON-RPC 2.0、会话/SSE/Bearer 鉴权、HTTP 资源订阅主动推送（events/state）、资源（guide/tools/state/events）与 `mindustry_task` prompt；
 - 脚本：bootstrap / start-server / stop-server / smoke / **integration（隔离端到端）** / install（release 安装）；`.github/workflows/ci.yml`；
 - 渲染：确定性 PNG/SVG/ASCII 与单元测试；
+- npm 分发：`npm/minductor-mcp`（`@550w-host/minductor-mcp`，Node >=18 启动器 shim + 平台 optionalDependencies `@550w-host/minductor-mcp-<platform>`，内置 `minductor-mcp`、`minductord` 与 mod jar）；`scripts/npm-pack.sh`、`scripts/npm-smoke.sh` 本地打包/隔离冒烟；`.github/workflows/release.yml` 多平台构建（cross 处理 linux-arm64）并发布 npm + GitHub Release。
 - 测试：Rust 单元测试（daemon hub/frame/schematic diff/rate-limiter/scoped-token/bridge-refresh + MCP HTTP/subscriptions + render + TUI）+ `scripts/integration.sh` 真实游戏端到端 30 项（写动作、repair + repair_area（批量真实回血）/research/factory/clear queue/possess、payload pickup/drop（unit+building）、deconstruct_area、logic links、schematic rotate/diff、game.set_rules、config schema、事件 hub 多订阅/心跳、多 bridge 会话路由与热加载增删刷新、MCP stdio + Streamable HTTP + 资源订阅、只读/限流/scoped token（profile/sessions/per-token rate）安全 daemon、TUI PTY）。
 
 后续方向：桌面真机帧捕获验证（当前环境缺 Xvfb/桌面 jar 未实测）、更多工厂/物流队列操作、状态增量订阅、动作编排器、OAuth/配额与跨节点多会话。

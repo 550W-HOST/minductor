@@ -48,6 +48,19 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate npm package manifest and launcher syntax
+        run: |
+          node --check npm/minductor-mcp/bin/minductor-mcp.js
+          node --check npm/scripts/make-platform-package.mjs
+          node -e "const p=require('./npm/minductor-mcp/package.json'); for (const [k,v] of Object.entries(p.optionalDependencies)) { if (v !== p.version) throw new Error('optionalDependency ' + k + '@' + v + ' does not match ' + p.version); }"
+          mkdir -p .minductor/tmp
+          npm pack npm/minductor-mcp --pack-destination .minductor/tmp --silent
+
       - name: Unit tests
         run: cargo test --workspace
 

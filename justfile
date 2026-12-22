@@ -47,6 +47,14 @@ ci:
 install:
     ./scripts/install.sh
 
+# Build and pack the npm MCP packages for the current host into .minductor/artifacts/npm.
+npm-pack:
+    ./scripts/npm-pack.sh
+
+# Install locally packed npm tarballs into an isolated prefix and smoke-test the launcher.
+npm-smoke:
+    ./scripts/npm-smoke.sh
+
 # Show the command to activate the development environment in this shell.
 env:
     @echo 'source scripts/dev-env.sh'

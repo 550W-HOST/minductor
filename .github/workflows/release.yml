@@ -1,0 +1,206 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish npm packages (requires NPM_TOKEN secret)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  MINDUCTOR_TOOLCHAIN_HOME: ${{ github.workspace }}/.ci-toolchain
+  SERVER_JAR_SHA256: faeaf247a8b622de940181a96cb21cb20692d3c3da4e8ac3f79cb4af5059aa6c
+
+jobs:
+  mod-jar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download Mindustry v160.8 server jar
+        run: |
+          set -euo pipefail
+          mkdir -p "$MINDUCTOR_TOOLCHAIN_HOME/mindustry/v160.8"
+          jar="$MINDUCTOR_TOOLCHAIN_HOME/mindustry/v160.8/server-release.jar"
+          curl -fL --retry 3 --connect-timeout 20 \
+            -o "$jar" \
+            "https://github.com/Anuken/Mindustry/releases/download/v160.8/server-release.jar" \
+            || curl -fL --retry 3 --connect-timeout 20 \
+              -o "$jar" \
+              "https://gh-proxy.com/https://github.com/Anuken/Mindustry/releases/download/v160.8/server-release.jar"
+          echo "$SERVER_JAR_SHA256  $jar" | sha256sum -c -
+
+      - name: Build mod jar
+        run: |
+          set -euo pipefail
+          export MINDUCTOR_JAVA_HOME="${JAVA_HOME:-$MINDUCTOR_TOOLCHAIN_HOME/jdk}"
+          export MINDUCTOR_SERVER_JAR="$MINDUCTOR_TOOLCHAIN_HOME/mindustry/v160.8/server-release.jar"
+          bash mod/build.sh
+
+      - name: Upload mod jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: mod-jar
+          path: mod/build/minductor-mod.jar
+          if-no-files-found: error
+
+  platform:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - platform: linux-arm64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            cross: true
+          - platform: darwin-x64
+            os: macos-13
+            target: x86_64-apple-darwin
+            cross: false
+          - platform: darwin-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            cross: false
+          - platform: win32-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cross: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cross (linux-arm64)
+        if: matrix.cross
+        run: cargo install cross --locked
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            cross build --release --target "${{ matrix.target }}" -p minductor-mcp -p minductor-daemon
+          else
+            cargo build --release --target "${{ matrix.target }}" -p minductor-mcp -p minductor-daemon
+          fi
+          out="dist/${{ matrix.platform }}"
+          mkdir -p "$out"
+          exe=""
+          if [[ "${{ matrix.platform }}" == win32-* ]]; then exe=".exe"; fi
+          cp "target/${{ matrix.target }}/release/minductor-mcp${exe}" "$out/minductor-mcp${exe}"
+          cp "target/${{ matrix.target }}/release/minductord${exe}" "$out/minductord${exe}"
+          ls -l "$out"
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.platform }}
+          path: dist/${{ matrix.platform }}/
+          if-no-files-found: error
+
+  package:
+    needs: [mod-jar, platform]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Download mod jar
+        uses: actions/download-artifact@v4
+        with:
+          name: mod-jar
+          path: .npm-build/mod-jar
+
+      - name: Download platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+          path: .npm-build/binaries
+
+      - name: Build and pack npm packages
+        run: |
+          set -euo pipefail
+          node -e "const p=require('./npm/minductor-mcp/package.json'); for (const [k,v] of Object.entries(p.optionalDependencies)) { if (v !== p.version) { throw new Error('optionalDependency ' + k + '@' + v + ' does not match package version ' + p.version); } }"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            pkg_version="$(node -p "require('./npm/minductor-mcp/package.json').version")"
+            if [[ "$tag_version" != "$pkg_version" ]]; then
+              echo "tag version $tag_version does not match npm package version $pkg_version" >&2
+              exit 1
+            fi
+          fi
+          mkdir -p .npm-build/packages .npm-build/release
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+            node npm/scripts/make-platform-package.mjs \
+              --platform "$platform" \
+              --bin-dir ".npm-build/binaries/binaries-$platform" \
+              --mod-jar ".npm-build/mod-jar/minductor-mod.jar" \
+              --out-dir ".npm-build/packages/minductor-mcp-$platform"
+          done
+          npm pack npm/minductor-mcp --pack-destination .npm-build/release --silent
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+            npm pack ".npm-build/packages/minductor-mcp-$platform" --pack-destination .npm-build/release --silent
+          done
+          cp .npm-build/mod-jar/minductor-mod.jar .npm-build/release/
+          ls -lh .npm-build/release
+
+      - name: Publish npm packages
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "NPM_TOKEN secret is not configured; cannot publish to npm" >&2
+            exit 1
+          fi
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+            (cd ".npm-build/packages/minductor-mcp-$platform" && npm publish --access public --registry https://registry.npmjs.org)
+          done
+          npm publish npm/minductor-mcp --access public --registry https://registry.npmjs.org
+
+      - name: Create GitHub release and upload assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" .npm-build/release/* --clobber
+          else
+            gh release create "$tag" .npm-build/release/* --title "minductor $tag" --generate-notes
+          fi

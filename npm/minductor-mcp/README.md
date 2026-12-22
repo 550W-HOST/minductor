@@ -1,0 +1,68 @@
+# @550w-host/minductor-mcp
+
+MCP server for **Minductor**, the Mindustry agent control plane. This package
+bundles the `minductor-mcp` MCP server plus its sibling `minductord` daemon and
+`minductor-mod.jar` for your platform via optional native packages:
+
+| Platform | Optional package |
+| --- | --- |
+| Linux x64 | `@550w-host/minductor-mcp-linux-x64` |
+| Linux arm64 | `@550w-host/minductor-mcp-linux-arm64` |
+| macOS x64 | `@550w-host/minductor-mcp-darwin-x64` |
+| macOS arm64 | `@550w-host/minductor-mcp-darwin-arm64` |
+| Windows x64 | `@550w-host/minductor-mcp-win32-x64` |
+
+## MCP client configuration (stdio)
+
+```json
+{
+  "mcpServers": {
+    "minductor": {
+      "command": "npx",
+      "args": ["-y", "@550w-host/minductor-mcp", "--profile", "builder", "--mode", "hybrid"]
+    }
+  }
+}
+```
+
+Or install globally:
+
+```bash
+npm install -g @550w-host/minductor-mcp
+minductor-mcp --profile builder --mode hybrid
+```
+
+Useful flags:
+
+- `--profile core|builder|commander|logic|vision|full|admin` (default `builder`)
+- `--mode search|hybrid|direct` (default `hybrid`)
+- `--include` / `--exclude` (comma-separated categories or tool names)
+- `--session <id>` (multi-bridge session routing)
+- `--read-only` / `--rate-limit <requests>/<seconds>`
+- `--http --bind 127.0.0.1 --port 8765 --token <secret>` (Streamable HTTP mode)
+
+The launcher automatically spawns the bundled `minductord` daemon when no
+healthy daemon is already running. Discovery defaults to
+`~/.local/share/minductor/run/daemon.json` (override with
+`MINDUCTOR_DAEMON_DISCOVERY`). Set `MINDUCTOR_MCP_BIN` to run a custom
+`minductor-mcp` binary instead of the bundled platform binary.
+
+## Mod jar helper
+
+Print the path of the bundled Mindustry mod jar:
+
+```bash
+npx -y @550w-host/minductor-mcp --print-mod-jar
+```
+
+Copy it into your Mindustry server `mods/` directory (for example
+`config/mods/minductor-mod.jar` in a server runtime directory), then start the
+server with `MINDUCTOR_ENABLE_DEBUG=1` if debug actions are needed.
+
+Note: the npm package ships the external agent control plane; the Mindustry
+game/server still requires Java 17 and its own server jar.
+
+## License
+
+License not yet declared; see the repository
+(https://github.com/550W-HOST/minductor) for status before redistributing.
