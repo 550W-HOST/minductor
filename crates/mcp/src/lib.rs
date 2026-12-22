@@ -54,7 +54,7 @@ const HOT_TOOLS: &[&str] = &[
 
 const GUIDE: &str = r#"# Minductor usage guide
 
-Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 40+ tools.
+Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (52 in the current build).
 
 ## How to call tools
 
@@ -74,13 +74,15 @@ The canonical tool name is `<category>.<action>` (for example `world.query_area`
 - Write actions are **asynchronous operations**: `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.attack`, `action.follow`, `action.schematic_place`, etc. return `{opId, kind, status, progress, data}`. Poll with `action.get` (`{"opId": "op-1"}`) or watch `op.*` events; cancel with `action.cancel`.
 - Typical loop: `game.get_state` -> `world.query_area` around the assistant/core -> choose an action -> poll `action.get` until `done`/`failed` -> verify with `world.get_tile` / `game.get_state` or `view.render_map`.
 - `action.get` / `action.cancel` accept `opId` or `op_id`.
-- Events: `events.watch` takes `{since?, types?, timeoutMs?, max?}`; `since=-1` means only new events, `since=0` replays the ring buffer. Event types include `world.load`, `wave.start`, `block.built`, `block.broken`, `unit.spawn`, `unit.destroy`, `op.created`, `op.progress`, `op.done`, `op.failed`, `op.cancelled`.
-- Rendering: `view.render_map` returns a PNG image (inline image content) or ASCII/SVG schematic; defaults to a 40x30 viewport centered on the assistant/core. Use `format: "ascii"` for a token-light map or `png` for visual inspection. `view.get_frame` is unsupported on headless servers (desktop framebuffer capture is future work).
+- Events: `events.watch` takes `{since?, types?, timeoutMs?, max?}`; `since=-1` means only new events, `since=0` replays the ring buffer. Events are served by the daemon event hub (single upstream mod stream, multi-subscriber ring buffer, sessionId-aware reconnect/gap); responses include `sessionId`. Event types include `world.load`, `wave.start`, `block.built`, `block.broken`, `unit.spawn`, `unit.destroy`, `op.created`, `op.progress`, `op.done`, `op.failed`, `op.cancelled`, `tech.researched`, `factory.plan`.
+- Rendering: `view.render_map` returns a PNG image (inline image content) or ASCII/SVG schematic; defaults to a 40x30 viewport centered on the assistant/core. Use `format: "ascii"` for a token-light map or `png` for visual inspection. `view.get_frame` is unsupported on headless servers (501); on the desktop mod it captures the live framebuffer as PNG/JPEG/RGBA.
 - mlog: `logic.validate_mlog` checks code; `logic.list_processors` / `logic.get_processor` / `logic.set_code` inspect and program logic processor buildings.
 - Schematics: `schematic.export` turns an area into base64 `.msch`; `schematic.info` decodes it; `schematic.place` places it (top-left x,y; default queues BuildPlans for the assistant, `instant: true` requires the server to be started with `MINDUCTOR_ENABLE_DEBUG=1`).
 - Economy: `action.withdraw` / `action.deposit` transfer items between a building (default team core) and the assistant; `action.configure` sets sorter/switch configs.
+- Repair/research/factories: `action.repair` heals a damaged friendly building via the assistant's native healing; `action.research` checks tech prerequisites/costs (waived in sandbox/infinite resources) and unlocks content; `action.set_factory_plan` selects a UnitFactory/UnitAssembler plan; `entity.get_building` includes enriched power/status/factory queue fields.
 - Military: `military.attack` targets a unit/building/position; `military.follow` follows a unit; `military.command_units` commands team units (move/stop/repair/rebuild/mine/assist); `military.set_stance` sets stance.
-- Debug tools (`debug.give`, `debug.spawn_unit`, instant schematic placement) are disabled by default and require the headless server to have `MINDUCTOR_ENABLE_DEBUG=1`; otherwise they return 403 `debug_disabled`.
+- Debug tools (`debug.give`, `debug.spawn_unit`, `debug.damage_building`, `debug.set_health`, instant schematic placement) are disabled by default and require the headless server to have `MINDUCTOR_ENABLE_DEBUG=1`; otherwise they return 403 `debug_disabled`.
+- `view.get_frame` captures the desktop framebuffer as PNG/JPEG/RGBA via the desktop mod; headless servers return 501 unsupported (use `view.render_map` instead).
 
 ## Profiles and modes
 

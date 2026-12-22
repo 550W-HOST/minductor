@@ -269,6 +269,21 @@ impl ModClient {
     pub async fn building(&self, id: i64) -> Result<Value, ClientError> {
         self.get(&format!("/v1/buildings/{id}"), &[]).await
     }
+    pub async fn frame(
+        &self,
+        format: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Result<Value, ClientError> {
+        let mut q = vec![("format", format.to_string())];
+        if let Some(w) = width {
+            q.push(("width", w.to_string()));
+        }
+        if let Some(h) = height {
+            q.push(("height", h.to_string()));
+        }
+        self.get("/v1/frame", &q).await
+    }
     pub async fn action(&self, body: &Value) -> Result<Value, ClientError> {
         self.post("/v1/actions", Some(body)).await
     }

@@ -15,15 +15,16 @@ Minductor 是给 Mindustry（开源塔防/自动化 RTS，Java/libGDX）用的 *
 ┌──────────────────────────── Mindustry (Java 17) ───────────────────────────┐
 │  mod/src/minductor (GameBridge + BridgeServer)                            │
 │  - 游戏线程上的 Callable 调度                                              │
-│  - 查询: health/capabilities/state/tile/area/content/units/buildings       │
-│  - 动作: move_to/stop/mine/build/deconstruct/pause/resume/start_wave       │
-│  - 事件环 + NDJSON 流                                                      │
+│  - 查询: health/capabilities/state/tile/area/content/units/buildings/...   │
+│  - 动作: move/build/deconstruct/mine/repair/research/factory/configure...  │
+│  - 事件环 + NDJSON 流；桌面 mod 可选 framebuffer 抓帧 (/v1/frame)          │
 └───────────────┬────────────────────────────────────────────────────────────┘
                 │ loopback HTTP + Bearer token (discovery: bridge.json)
                 ▼
 ┌──────────────────────────── minductord (Rust) ─────────────────────────────┐
-│  crates/daemon: 工具注册表、profile/include/exclude 过滤、搜索评分、        │
-│                 /v1/tools/call 调度、events/stream 代理、view.render_map    │
+│  crates/daemon: 工具注册表/profile/include/exclude 过滤、搜索评分、        │
+│                 /v1/tools/call 调度、事件 hub(ring+多订阅 fan-out)、        │
+│                 view.render_map / view.get_frame、示意渲染                  │
 │  crates/render: 确定性 PNG/SVG/ASCII 示意渲染                              │
 │  crates/client: ModClient / DaemonClient / ensure_daemon                   │
 └───────────────┬────────────────────────────────────────────────────────────┘
@@ -164,13 +165,13 @@ MCP 中 `api_*` 的 `name` 参数同时接受点号与下划线形式（例如 `
 | `world` | `world.get_tile`, `world.query_area` | tile/区域快照 |
 | `entity` | `entity.list_units`, `entity.get_unit`, `entity.list_buildings`, `entity.get_building` | 单位/建筑实体 |
 | `content` | `content.list`, `content.get`, `content.tech_tree` | 方块/物品/液体/单位目录与科技树 |
-| `action` | `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.stop`, `action.configure`, `action.withdraw`, `action.deposit`, `action.respawn`, `action.get`, `action.cancel`, `action.list` | 助手/建筑/经济操作队列 |
+| `action` | `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.stop`, `action.configure`, `action.withdraw`, `action.deposit`, `action.respawn`, `action.repair`, `action.research`, `action.set_factory_plan`, `action.get`, `action.cancel`, `action.list` | 助手/建筑/经济/研究/工厂计划操作队列 |
 | `military` | `military.attack`, `military.follow`, `military.command_units`, `military.set_stance` | 战斗、跟随与团队单位指挥 |
 | `logic` | `logic.list_processors`, `logic.get_processor`, `logic.set_code`, `logic.validate_mlog`, `logic.list_memories`, `logic.read_memory`, `logic.write_memory` | Mindustry Logic (mlog) 处理器与 memory cell/bank |
 | `schematic` | `schematic.info`, `schematic.export`, `schematic.place` | `.msch` 解析、区域导出、队列/即时放置 |
 | `events` | `events.watch` | 事件批量拉取（支持游标与类型过滤） |
-| `view` | `view.render_map`, `view.get_frame` | 示意渲染；真实桌面帧当前返回 unsupported |
-| `debug` | `debug.give`, `debug.spawn_unit` | 调试/测试辅助（需服务端 `MINDUCTOR_ENABLE_DEBUG=1`） |
+| `view` | `view.render_map`, `view.get_frame` | 示意渲染；`view.get_frame` 在桌面 mod 抓取 framebuffer（PNG/JPEG/RGBA），headless 返回 501 unsupported |
+| `debug` | `debug.give`, `debug.spawn_unit`, `debug.damage_building`, `debug.set_health` | 调试/测试辅助（需服务端 `MINDUCTOR_ENABLE_DEBUG=1`） |
 
 Profile：
 
@@ -183,7 +184,7 @@ Profile：
 - `admin` = `full` + `debug`
 - 未指定 profile 时不过滤（全部工具）；未知 profile 返回 400。
 
-当前共 47 个工具；`debug` 类动作在 mod 侧默认关闭，只有启动服务器时设置 `MINDUCTOR_ENABLE_DEBUG=1` 才允许执行（工具仍可列出，调用返回 403 `debug_disabled`）。
+当前共 52 个工具；`debug` 类动作在 mod 侧默认关闭，只有启动服务器时设置 `MINDUCTOR_ENABLE_DEBUG=1` 才允许执行（工具仍可列出，调用返回 403 `debug_disabled`）。
 
 `include` / `exclude` 可匹配分类名、精确工具名或 `前缀.*`；过滤在 `/v1/tools` 与 `/v1/tools/call` 都会执行，拒绝返回 403 `tool_not_allowed`。
 
@@ -197,7 +198,9 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 
 - `GET /v1/events?since=&types=&timeoutMs=&max=`：批量拉取；`since=-1` 表示从最新开始，`since=0` 从最旧开始；响应含 `latestSeq` / `oldestSeq` / `gap` / `more`。
 - `GET /v1/stream?since=&types=&heartbeatMs=&maxSeconds=`：NDJSON 长连接，支持 `type`、`op.*` 通配和 `heartbeat`；游标落后过多时先发 `stream.gap`。
-- daemon 的 `/v1/events` 与 `/v1/stream` 直接代理 mod，客户端断开流即停止上游连接。
+- daemon 维护**事件 hub**：一个上游任务持续消费 mod `/v1/stream`，daemon 内存保留 ring buffer（4096 条）并对 `/v1/events`、`/v1/stream`、`events.watch` 提供多订阅者 fan-out。每个流订阅者维护自己的游标；慢客户端不会阻塞上游或其它客户端，落后 ring 时收到 `stream.gap`（`reason: buffer_overflow`）并跳到最旧事件。
+- Hub 感知 `sessionId`（从 bridge discovery / mod health 获取）：mod 会话变化时清空 ring、seq 重置，流订阅者收到 `stream.gap`（`reason: session_changed`、新 `sessionId`），所有事件/心跳/响应均带 `sessionId`；`/v1/health` 的 `events` 字段提供 hub 状态（`sessionId/latestSeq/oldestSeq/buffered/upstreamConnected/upstreamError`）。
+- 事件 `types` 过滤、`since` 游标/回放、`heartbeatMs`、`maxSeconds` 语义与 mod 兼容；连接断开自动退避重连并按最新游标续传。
 - CLI：`minductor api watch [--types] [--since] [--json]`（额外提供 `--max-seconds` / `--heartbeat-ms` 便于测试）。
 
 动作采用 **op 模型**：写操作立即返回 `{opId, kind, status, progress, data}`（多数为 `running`/`done`），之后通过 `action.get` 轮询或监听 `op.*` 事件。状态一般有 `running` / `done` / `failed` / `cancelled`。
@@ -210,7 +213,9 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 - `svg`：自包含 SVG 字符串（`data.svg`），建筑/单位带 `<title>` tooltip。
 - `ascii`：每 tile 一字符（`~` 水、`*` 矿、`#` 墙/静态块、`C` core 建筑、`B` 其他建筑、`@` 助手、`u` 友方单位、`e` 敌方单位、`.` 地面），`text` 直接包含 ASCII 图。
 
-默认视口 40x30，以助手（其次 core，其次地图中心）居中，越界自动 clamp；`scale` 会 clamp 到 4..32；面积超过 400x400 或像素超过 1600 会返回参数错误。`view.get_frame` 当前在 headless 模式下返回 `unsupported`（真实帧需要桌面 mod）。
+默认视口 40x30，以助手（其次 core，其次地图中心）居中，越界自动 clamp；`scale` 会 clamp 到 4..32；面积超过 400x400 或像素超过 1600 会返回参数错误。
+
+`view.get_frame` 用于桌面真实帧：桌面 mod 暴露 `GET /v1/frame?format=png|jpeg|rgba&width=&height=`（libGDX `ScreenUtils.getFrameBufferPixmap` + `PixmapIO`/ImageIO，支持缩放与 PNG/JPEG/base64 raw RGBA），daemon 解析并返回 `ToolResult.image`（PNG/JPEG）或 `data`（raw RGBA）。headless 服务器不进入 GL 路径，保持返回 501 `unsupported`；当前环境无 DISPLAY，桌面路径已完成编译验证与 daemon 解析单测，但桌面真机抓帧未实测。
 
 ## 环境变量
 
@@ -227,7 +232,7 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 | `MINDUCTOR_JAVA_HOME` / `MINDUCTOR_SERVER_JAR` / `MINDUCTOR_MOD_JAR` | 构建/启动脚本使用的工具链路径 |
 | `MINDUCTOR_MAP` / `MINDUCTOR_MODE` / `MINDUCTOR_PORT` / `MINDUCTOR_BIND` | `start-server.sh` 的服务器参数 |
 | `MINDUCTOR_GAME_PORT` | 可选 Mindustry 游戏端口（用于多实例/集成测试，如 6568） |
-| `MINDUCTOR_ENABLE_DEBUG` | 设为 `1` 启用 mod 侧 `debug.give`/`debug.spawn_unit` 与 `schematic.place instant`（默认关闭） |
+| `MINDUCTOR_ENABLE_DEBUG` | 设为 `1` 启用 mod 侧 `debug.give`/`debug.spawn_unit`/`debug.damage_building`/`debug.set_health` 与 `schematic.place instant`（默认关闭） |
 | `MINDUCTOR_INSTALL_DIR` | `scripts/install.sh` 的二进制安装目录（默认 `~/.local/bin`） |
 | `MINDUCTOR_TOOLCHAIN_HOME` / `MINDUCTOR_INTEGRATION_DIR` | `scripts/integration.sh` 的工具链根目录 / 隔离运行目录（默认 `.minductor/integration`） |
 
@@ -235,15 +240,15 @@ mod 维护环形事件缓冲（带单调递增 `seq`）。事件信封：
 
 当前已完成：
 
-- Java 17 mod（真实 Mindustry v160.8 headless 验证）：HTTP 查询、动作队列（移动/建造/拆除/采矿/攻击/跟随/配置/存取/指挥/复活/放置 schematic）、事件流、mlog 校验/加载、memory cell 读写、科技树/波次/规则查询、debug 动作与 discovery；
-- Rust daemon：**47 个工具**注册/搜索/profile/include/exclude、事件与流代理、示意渲染；
+- Java 17 mod（真实 Mindustry v160.8 headless 验证）：HTTP 查询、动作队列（移动/建造/拆除/采矿/攻击/跟随/配置/存取/指挥/复活/修复/研究/工厂计划/放置 schematic）、事件流、mlog 校验/加载、memory cell 读写、科技树/波次/规则查询、debug 动作（give/spawn_unit/damage_building/set_health）、桌面 framebuffer 抓帧代码路径与 discovery；
+- Rust daemon：**52 个工具**注册/搜索/profile/include/exclude、daemon 事件 hub（ring buffer + 多订阅 fan-out + sessionId/重连/游标/回放/心跳）、示意渲染、`view.get_frame` 桌面帧解析；
 - Rust CLI：daemon/status/doctor/api/state/view/mcp/up/down + **TUI 调试控制台（键盘 + 鼠标）**；
 - MCP stdio server：search/hybrid/direct 三种模式、JSON-RPC 2.0、资源（guide/tools/state/events）与 `mindustry_task` prompt；
-- 脚本：bootstrap / start-server / stop-server / smoke / **integration（隔离端到端）** / install（release 安装）；
+- 脚本：bootstrap / start-server / stop-server / smoke / **integration（隔离端到端）** / install（release 安装）；`.github/workflows/ci.yml`；
 - 渲染：确定性 PNG/SVG/ASCII 与单元测试；
-- 测试：Rust 单元测试 + `scripts/integration.sh` 真实游戏端到端 18 项（写动作、mlog、memory、schematic、debug、MCP resources/prompts、TUI PTY）。
+- 测试：Rust 单元测试（daemon hub/frame + render + TUI）+ `scripts/integration.sh` 真实游戏端到端 21 项（写动作、repair/research/factory、mlog、memory、schematic、debug、事件 hub 多订阅/心跳、MCP resources/prompts、TUI PTY）。
 
-后续方向：桌面 mod 真实帧捕获、状态增量流/daemon 事件 hub、Streamable HTTP 传输、多游戏会话路由、`repair`/possession/工厂队列等更细动作、蓝图差异对比与动作编排器。
+后续方向：桌面真机帧捕获验证、MCP Streamable HTTP 传输、多游戏会话路由、possession/更多工厂队列操作、状态增量订阅、蓝图差异对比与动作编排器。
 
 ## 开发与测试
 
@@ -260,6 +265,6 @@ scripts/stop-server.sh
 scripts/integration.sh       # 隔离端口(47630/6568) + 独立 server/daemon 完整端到端
 ```
 
-也可以使用 `just`：`just bootstrap` / `just build` / `just test` / `just start` / `just stop` / `just smoke` / `just integration` / `just install` / `just env` / `just clean-dev`。
+也可以使用 `just`：`just bootstrap` / `just build` / `just fmt` / `just clippy` / `just test` / `just start` / `just stop` / `just smoke` / `just integration` / `just ci` / `just install` / `just env` / `just clean-dev`。
 
 仓库中 `mod/` 为游戏内桥接层，通常不需要修改；所有 daemon/CLI/MCP 行为以 `mod/src/minductor/GameBridge.java` 与 `BridgeServer.java` 的端点与字段为准。

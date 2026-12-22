@@ -6,7 +6,11 @@ import arc.math.geom.Vec2;
 import arc.struct.ObjectMap;
 import arc.struct.Seq;
 import arc.struct.StringMap;
+import arc.graphics.Pixmap;
+import arc.graphics.PixmapIO;
 import arc.util.Log;
+import arc.util.ScreenUtils;
+import arc.util.Time;
 import arc.util.serialization.Jval;
 
 import mindustry.Vars;
@@ -46,10 +50,16 @@ import mindustry.world.blocks.logic.LogicBlock;
 import mindustry.world.blocks.logic.MemoryBlock;
 import mindustry.world.blocks.storage.CoreBlock;
 import mindustry.world.blocks.storage.CoreBlock.CoreBuild;
+import mindustry.world.blocks.units.Reconstructor;
+import mindustry.world.blocks.units.UnitAssembler;
+import mindustry.world.blocks.units.UnitFactory;
 import mindustry.world.modules.ItemModule;
 import mindustry.world.modules.LiquidModule;
 
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
@@ -67,6 +77,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Base64;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -74,6 +85,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import javax.imageio.ImageIO;
 
 /**
  * In-game bridge: commands/queries/events exposed over a loopback HTTP API.
@@ -546,6 +558,71 @@ public final class GameBridge {
         return out;
     }
 
+    private static Jval factoryJson(Building building) {
+        try {
+            if (building instanceof UnitFactory.UnitFactoryBuild) {
+                UnitFactory.UnitFactoryBuild f = (UnitFactory.UnitFactoryBuild) building;
+                UnitFactory block = f.block instanceof UnitFactory ? (UnitFactory) f.block : null;
+                Jval plans = Jval.newArray();
+                if (block != null && block.plans != null) {
+                    for (UnitFactory.UnitPlan plan : block.plans) {
+                        if (plan == null || plan.unit == null) continue;
+                        plans.add(Jval.newObject()
+                                .put("unit", plan.unit.name)
+                                .put("time", round2(plan.time))
+                                .put("requirements", stacksJson(plan.requirements)));
+                    }
+                }
+                Jval out = Jval.newObject()
+                        .put("type", "unit_factory")
+                        .put("currentPlan", f.currentPlan)
+                        .put("progress", round2(f.fraction()))
+                        .put("plans", plans);
+                if (block != null && f.currentPlan >= 0 && f.currentPlan < block.plans.size) {
+                    UnitFactory.UnitPlan current = block.plans.get(f.currentPlan);
+                    if (current != null && current.unit != null) out.put("unit", current.unit.name);
+                }
+                return out;
+            }
+            if (building instanceof Reconstructor.ReconstructorBuild) {
+                Reconstructor.ReconstructorBuild f = (Reconstructor.ReconstructorBuild) building;
+                UnitType target = null;
+                try { target = f.unit(); } catch (Throwable ignored) {}
+                Jval out = Jval.newObject()
+                        .put("type", "reconstructor")
+                        .put("constructing", f.constructing())
+                        .put("progress", round2(f.fraction()));
+                if (target != null) out.put("unit", target.name);
+                return out;
+            }
+            if (building instanceof UnitAssembler.UnitAssemblerBuild) {
+                UnitAssembler.UnitAssemblerBuild f = (UnitAssembler.UnitAssemblerBuild) building;
+                UnitAssembler block = f.block instanceof UnitAssembler ? (UnitAssembler) f.block : null;
+                Jval plans = Jval.newArray();
+                if (block != null && block.plans != null) {
+                    for (UnitAssembler.AssemblerUnitPlan plan : block.plans) {
+                        if (plan == null || plan.unit == null) continue;
+                        plans.add(Jval.newObject()
+                                .put("unit", plan.unit.name)
+                                .put("time", round2(plan.time))
+                                .put("requirements", stacksJson(plan.itemReq)));
+                    }
+                }
+                Jval out = Jval.newObject()
+                        .put("type", "unit_assembler")
+                        .put("currentTier", f.currentTier)
+                        .put("progress", round2(f.progress))
+                        .put("plans", plans);
+                UnitType current = null;
+                try { current = f.unit(); } catch (Throwable ignored) {}
+                if (current != null) out.put("unit", current.name);
+                return out;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     private Jval buildingJson(Building building) {
         if (building == null) return null;
         Jval out = Jval.newObject()
@@ -555,19 +632,41 @@ public final class GameBridge {
                 .put("x", building.tileX())
                 .put("y", building.tileY())
                 .put("size", building.block == null ? 0 : building.block.size)
+                .put("rotation", building.rotation)
                 .put("health", round2(building.health))
                 .put("maxHealth", round2(building.maxHealth))
                 .put("enabled", building.enabled)
-                .put("efficiency", round2(building.efficiency));
+                .put("dead", building.dead)
+                .put("efficiency", round2(building.efficiency))
+                .put("potentialEfficiency", round2(building.potentialEfficiency))
+                .put("optionalEfficiency", round2(building.optionalEfficiency))
+                .put("configurable", building.block != null && building.block.configurable)
+                .put("category", building.block == null || building.block.category == null
+                        ? "" : building.block.category.name());
         try {
             Object config = building.config();
             if (config != null) out.put("config", String.valueOf(config));
         } catch (Throwable ignored) {
         }
+        try {
+            Object status = building.status();
+            if (status != null) out.put("status", String.valueOf(status));
+        } catch (Throwable ignored) {
+        }
+        if (building.power != null) {
+            try {
+                out.put("power", Jval.newObject()
+                        .put("status", round2(building.power.status))
+                        .put("links", building.power.links == null ? 0 : building.power.links.size));
+            } catch (Throwable ignored) {
+            }
+        }
         Jval items = itemsJson(building.items);
         if (items.asObject().size > 0) out.put("items", items);
         Jval liquids = liquidsJson(building.liquids);
         if (liquids.asObject().size > 0) out.put("liquids", liquids);
+        Jval factory = factoryJson(building);
+        if (factory != null) out.put("factory", factory);
         return out;
     }
 
@@ -644,19 +743,21 @@ public final class GameBridge {
         for (String kind : new String[]{"move_to", "stop", "mine", "build", "deconstruct",
                 "pause", "resume", "start_wave", "attack", "follow", "configure",
                 "withdraw", "deposit", "command_units", "set_stance", "respawn",
-                "schematic_place"}) {
+                "schematic_place", "repair", "research", "set_factory_plan"}) {
             actions.add(kind);
         }
         if (debugEnabled()) {
             actions.add("give");
             actions.add("spawn_unit");
+            actions.add("damage_building");
+            actions.add("set_health");
         }
         Jval endpoints = Jval.newArray();
         for (String endpoint : new String[]{"/v1/health", "/v1/capabilities", "/v1/state",
                 "/v1/tile", "/v1/area", "/v1/content", "/v1/units", "/v1/buildings",
                 "/v1/actions", "/v1/events", "/v1/stream", "/v1/logic/processors",
                 "/v1/logic/validate", "/v1/logic/memories", "/v1/schematics/info",
-                "/v1/schematics/export", "/v1/tech", "/v1/waves", "/v1/rules"}) {
+                "/v1/schematics/export", "/v1/tech", "/v1/waves", "/v1/rules", "/v1/frame"}) {
             endpoints.add(endpoint);
         }
         return Jval.newObject()
@@ -1411,7 +1512,9 @@ public final class GameBridge {
                         .put("name", node.name == null ? "" : node.name)
                         .put("depth", node.depth)
                         .put("requiresUnlock", node.requiresUnlock)
+                        .put("alwaysUnlocked", content.alwaysUnlocked)
                         .put("unlocked", content.unlockedNowHost())
+                        .put("researched", isExplicitlyResearched(content))
                         .put("requirements", stacksJson(node.requirements));
                 if (node.planet != null) item.put("planet", node.planet.name);
                 if (node.parent != null && node.parent.content != null) {
@@ -1739,6 +1842,113 @@ public final class GameBridge {
     }
 
     // ------------------------------------------------------------------
+    // Desktop framebuffer capture
+    // ------------------------------------------------------------------
+
+    private static byte[] encodeJpeg(Pixmap pixmap) throws IOException {
+        int w = pixmap.width;
+        int h = pixmap.height;
+        byte[] raw = new byte[w * h * 4];
+        ByteBuffer buffer = pixmap.getPixels();
+        buffer.position(0);
+        buffer.get(raw);
+        BufferedImage image = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+        int[] rgb = new int[w * h];
+        for (int i = 0; i < w * h; i++) {
+            int r = raw[i * 4] & 0xff;
+            int g = raw[i * 4 + 1] & 0xff;
+            int b = raw[i * 4 + 2] & 0xff;
+            rgb[i] = (r << 16) | (g << 8) | b;
+        }
+        image.setRGB(0, 0, w, h, rgb, 0, w);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        if (!ImageIO.write(image, "jpg", out)) {
+            throw new IOException("No JPEG encoder available");
+        }
+        return out.toByteArray();
+    }
+
+    /**
+     * Captures the desktop framebuffer via libGDX ScreenUtils/Pixmap.
+     * Headless servers return 501 unsupported; desktop capture requires a live
+     * GL context and is therefore only attempted on the desktop mod path.
+     */
+    public Jval frameJson(String format, int width, int height) throws ApiException {
+        if (Vars.headless || arc.Core.graphics == null) {
+            throw new ApiException(501, "unsupported",
+                    "view.get_frame requires the desktop Mindustry mod with a GL framebuffer; this bridge is headless");
+        }
+        String fmt = format == null || format.isEmpty() ? "png" : format.toLowerCase();
+        if (!fmt.equals("png") && !fmt.equals("jpeg") && !fmt.equals("jpg") && !fmt.equals("rgba") && !fmt.equals("raw")) {
+            throw new ApiException(400, "bad_request", "format must be png, jpeg or rgba");
+        }
+        final String finalFormat = fmt;
+        return call(() -> {
+            try {
+                int fw = arc.Core.graphics.getWidth();
+                int fh = arc.Core.graphics.getHeight();
+                if (fw <= 0 || fh <= 0) {
+                    throw new ApiException(503, "frame_unavailable", "Framebuffer size is unavailable");
+                }
+                int rw = width > 0 ? width : fw;
+                int rh = height > 0 ? height : fh;
+                rw = Math.max(1, Math.min(4096, rw));
+                rh = Math.max(1, Math.min(4096, rh));
+                if ((long) rw * (long) rh > 16_000_000L) {
+                    throw new ApiException(400, "bad_request", "Requested frame resolution is too large");
+                }
+                Pixmap captured = ScreenUtils.getFrameBufferPixmap(0, 0, fw, fh);
+                Pixmap scaled = null;
+                try {
+                    Pixmap source = captured;
+                    if (rw != fw || rh != fh) {
+                        scaled = new Pixmap(rw, rh);
+                        scaled.draw(captured, 0, 0, fw, fh, 0, 0, rw, rh);
+                        source = scaled;
+                    }
+                    Pixmap flipped = source.flipY();
+                    byte[] bytes;
+                    String mime;
+                    if (finalFormat.equals("rgba") || finalFormat.equals("raw")) {
+                        bytes = new byte[rw * rh * 4];
+                        ByteBuffer buffer = flipped.getPixels();
+                        buffer.position(0);
+                        buffer.get(bytes);
+                        mime = "application/octet-stream";
+                    } else if (finalFormat.equals("png")) {
+                        bytes = PixmapIO.writePngBytes(flipped);
+                        mime = "image/png";
+                    } else {
+                        bytes = encodeJpeg(flipped);
+                        mime = "image/jpeg";
+                    }
+                    String encoded = Base64.getEncoder().encodeToString(bytes);
+                    return Jval.newObject()
+                            .put("format", finalFormat)
+                            .put("mimeType", mime)
+                            .put("encoding", "base64")
+                            .put("data", encoded)
+                            .put("bytes", bytes.length)
+                            .put("width", rw)
+                            .put("height", rh)
+                            .put("sourceWidth", fw)
+                            .put("sourceHeight", fh)
+                            .put("desktop", true)
+                            .put("headless", false);
+                } finally {
+                    captured.dispose();
+                    if (scaled != null) scaled.dispose();
+                }
+            } catch (ApiException error) {
+                throw error;
+            } catch (Throwable error) {
+                throw new ApiException(503, "frame_capture_failed",
+                        "Desktop framebuffer capture failed: " + error.getMessage());
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
     // Actions / operations
     // ------------------------------------------------------------------
 
@@ -1779,6 +1989,10 @@ public final class GameBridge {
         volatile float attackX;
         volatile float attackY;
         volatile long attackStartedTick;
+        // repair
+        volatile Building repairBuilding;
+        volatile float repairStartHealth;
+        volatile boolean repairArrived;
 
         Op(String id, String kind) {
             this.id = id;
@@ -1896,6 +2110,16 @@ public final class GameBridge {
                 return createGive(request);
             case "spawn_unit":
                 return createSpawnUnit(request);
+            case "repair":
+                return createRepair(request);
+            case "research":
+                return createResearch(request);
+            case "set_factory_plan":
+                return createSetFactoryPlan(request);
+            case "damage_building":
+                return createDebugDamageBuilding(request);
+            case "set_health":
+                return createDebugSetHealth(request);
             case "schematic_place":
                 return createSchematicPlace(request);
             default:
@@ -1988,7 +2212,7 @@ public final class GameBridge {
         if (tolerance <= 0f) tolerance = 0.75f;
         int timeoutTicks = request.has("timeoutTicks")
                 ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 600))) : 600;
-        cancelOps(new String[]{"move_to", "attack", "follow"}, "superseded", "Superseded by a newer move_to");
+        cancelOps(new String[]{"move_to", "attack", "follow", "repair"}, "superseded", "Superseded by a newer move_to");
         controller.setTarget(x * Vars.tilesize, y * Vars.tilesize);
         Op op = newOp("move_to", request);
         op.targetX = x;
@@ -2007,7 +2231,7 @@ public final class GameBridge {
             assistant.mineTile(null);
             assistant.mineTimer(0f);
         }
-        cancelOps(new String[]{"move_to", "follow", "attack", "mine"}, "stopped", "Cancelled by stop");
+        cancelOps(new String[]{"move_to", "follow", "attack", "mine", "repair"}, "stopped", "Cancelled by stop");
         return finishImmediate("stop", "stopped", Jval.newObject());
     }
 
@@ -2137,7 +2361,7 @@ public final class GameBridge {
     private Jval createAttack(Jval request) throws ApiException {
         requireGame();
         requireAssistant();
-        cancelOps(new String[]{"move_to", "attack", "follow"}, "superseded", "Superseded by a new attack");
+        cancelOps(new String[]{"move_to", "attack", "follow", "repair"}, "superseded", "Superseded by a new attack");
         Op op = newOp("attack", request);
         int timeoutTicks = request.has("timeoutTicks")
                 ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 1200))) : 1200;
@@ -2193,7 +2417,7 @@ public final class GameBridge {
         if (target == assistant) throw new ApiException(422, "bad_target", "Cannot follow the assistant itself");
         float distance = request.has("distance") ? request.getFloat("distance", 3f) : 3f;
         distance = Math.max(0.5f, Math.min(40f, distance));
-        cancelOps(new String[]{"move_to", "attack", "follow"}, "superseded", "Superseded by a new follow");
+        cancelOps(new String[]{"move_to", "attack", "follow", "repair"}, "superseded", "Superseded by a new follow");
         controller.follow(target, distance * Vars.tilesize);
         Op op = newOp("follow", request);
         op.targetUnit = target;
@@ -2395,7 +2619,7 @@ public final class GameBridge {
         assistant = null;
         controller = null;
         if (old != null && old.isValid()) old.remove();
-        cancelOps(new String[]{"move_to", "follow", "attack", "mine"}, "assistant_respawned",
+        cancelOps(new String[]{"move_to", "follow", "attack", "mine", "repair"}, "assistant_respawned",
                 "Assistant respawned");
         Unit next = spawnAssistantAt(core);
         if (next == null) throw new ApiException(500, "respawn_failed", "Failed to spawn assistant");
@@ -2490,6 +2714,381 @@ public final class GameBridge {
                 .put("x", round2(tile(centerX)))
                 .put("y", round2(tile(centerY)));
         return finishDone("spawn_unit", request, data);
+    }
+
+    private static boolean isExplicitlyResearched(UnlockableContent content) {
+        if (content == null) return false;
+        try {
+            if (content.alwaysUnlocked) return true;
+            if (content.unlocked()) return true;
+        } catch (Throwable ignored) {
+        }
+        try {
+            return Vars.state.rules.researched != null && Vars.state.rules.researched.contains(content);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static UnlockableContent findAnyContent(String name) {
+        if (name == null || name.isEmpty()) return null;
+        UnlockableContent content = Vars.content.block(name);
+        if (content != null) return content;
+        content = Vars.content.item(name);
+        if (content != null) return content;
+        content = Vars.content.liquid(name);
+        if (content != null) return content;
+        return Vars.content.unit(name);
+    }
+
+    private Jval createRepair(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        Building target = resolveBuilding(request, false);
+        if (target == null || target.dead || !target.isValid() || target.health <= 0f) {
+            throw new ApiException(404, "building_not_found", "Building not found or destroyed");
+        }
+        if (target.team != assistant.team) {
+            throw new ApiException(422, "wrong_team", "Cannot repair another team's building");
+        }
+        if (!assistant.canBuild()) {
+            throw new ApiException(422, "cannot_build", "Assistant unit cannot build/repair");
+        }
+        if (target.health >= target.maxHealth - 0.001f) {
+            Jval data = Jval.newObject()
+                    .put("buildingId", target.id)
+                    .put("block", target.block == null ? "" : target.block.name)
+                    .put("x", target.tileX())
+                    .put("y", target.tileY())
+                    .put("health", round2(target.health))
+                    .put("maxHealth", round2(target.maxHealth))
+                    .put("alreadyFull", true);
+            return finishDone("repair", request, data);
+        }
+        cancelOps(new String[]{"repair", "move_to", "attack", "follow"}, "superseded",
+                "Superseded by a new repair");
+        if (controller != null) controller.stop();
+        controller.setTarget(target.x(), target.y());
+        Op op = newOp("repair", request);
+        op.repairBuilding = target;
+        op.repairStartHealth = target.health;
+        op.repairArrived = false;
+        int timeoutTicks = request.has("timeoutTicks")
+                ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 1200))) : 1200;
+        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
+        op.data = Jval.newObject()
+                .put("buildingId", target.id)
+                .put("block", target.block == null ? "" : target.block.name)
+                .put("x", target.tileX())
+                .put("y", target.tileY())
+                .put("startHealth", round2(target.health))
+                .put("maxHealth", round2(target.maxHealth));
+        return op.toJson();
+    }
+
+    private void updateRepair(Op op, long tick) {
+        if (assistant == null || assistant.dead || !assistant.isValid()) {
+            finishOp(op, "failed", "assistant_lost", "Assistant is no longer available", op.data);
+            return;
+        }
+        Building target = op.repairBuilding;
+        if (target == null || target.dead || !target.isValid() || target.health <= 0f) {
+            if (controller != null) controller.stop();
+            finishOp(op, "failed", "target_gone", "Repair target is no longer available", op.data);
+            return;
+        }
+        if (target.health >= target.maxHealth - 0.001f) {
+            if (controller != null) controller.stop();
+            finishOp(op, "done", null, null, Jval.newObject()
+                    .put("buildingId", target.id)
+                    .put("block", target.block == null ? "" : target.block.name)
+                    .put("x", target.tileX())
+                    .put("y", target.tileY())
+                    .put("startHealth", round2(op.repairStartHealth))
+                    .put("health", round2(target.health))
+                    .put("maxHealth", round2(target.maxHealth))
+                    .put("healed", round2(target.health - op.repairStartHealth))
+                    .put("repaired", true));
+            return;
+        }
+        if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
+            if (controller != null) controller.stop();
+            finishOp(op, "failed", "timeout", "Repair did not finish in time", Jval.newObject()
+                    .put("buildingId", target.id)
+                    .put("x", target.tileX())
+                    .put("y", target.tileY())
+                    .put("health", round2(target.health))
+                    .put("maxHealth", round2(target.maxHealth)));
+            return;
+        }
+        float distance = (float) Math.hypot(target.x() - assistant.x, target.y() - assistant.y);
+        float range = Math.max(Vars.tilesize * 2f, assistant.type.buildRange * 0.85f);
+        if (!op.repairArrived) {
+            if (distance <= range) {
+                if (controller != null) controller.stop();
+                op.repairArrived = true;
+            } else {
+                if (controller != null) controller.setTarget(target.x(), target.y());
+            }
+        }
+        if (distance <= range + Vars.tilesize) {
+            float rate = 120f * Math.max(0.1f, assistant.type.buildSpeed)
+                    * Math.max(0.1f, assistant.buildSpeedMultiplier)
+                    * Vars.state.rules.buildSpeed(assistant.team);
+            target.heal(rate * Time.delta);
+            float progress = (target.health - op.repairStartHealth)
+                    / Math.max(1f, target.maxHealth - op.repairStartHealth);
+            emitProgress(op, Math.max(0f, Math.min(0.99f, progress)));
+            if (target.health >= target.maxHealth - 0.001f) {
+                if (controller != null) controller.stop();
+                finishOp(op, "done", null, null, Jval.newObject()
+                        .put("buildingId", target.id)
+                        .put("block", target.block == null ? "" : target.block.name)
+                        .put("x", target.tileX())
+                        .put("y", target.tileY())
+                        .put("startHealth", round2(op.repairStartHealth))
+                        .put("health", round2(target.health))
+                        .put("maxHealth", round2(target.maxHealth))
+                        .put("healed", round2(target.health - op.repairStartHealth))
+                        .put("repaired", true));
+            }
+        }
+    }
+
+    private Jval createResearch(Jval request) throws ApiException {
+        requireGame();
+        String name = request.has("name") ? request.getString("name", "")
+                : (request.has("content") ? request.getString("content", "") : "");
+        if (name.isEmpty()) throw new ApiException(400, "bad_request", "Missing field: name");
+        UnlockableContent content = findAnyContent(name);
+        if (content == null) {
+            throw new ApiException(404, "content_not_found", "Unknown content: " + name);
+        }
+        TechTree.TechNode node = null;
+        if (TechTree.all != null) {
+            for (TechTree.TechNode candidate : TechTree.all) {
+                if (candidate != null && candidate.content == content) {
+                    node = candidate;
+                    break;
+                }
+            }
+        }
+        if (node == null) node = content.techNode;
+        boolean campaign = Vars.state.isCampaign();
+        boolean infinite = Vars.state.rules.infiniteResources
+                || (assistant != null && assistant.team != null && assistant.team.rules().infiniteResources);
+        boolean already = isExplicitlyResearched(content);
+        Jval base = Jval.newObject()
+                .put("content", content.name)
+                .put("kind", content.getContentType() == null ? "" : content.getContentType().name())
+                .put("name", node == null || node.name == null ? content.name : node.name)
+                .put("campaign", campaign)
+                .put("sandbox", !campaign)
+                .put("infiniteResources", infinite)
+                .put("unlocked", content.unlockedNowHost());
+        if (already) {
+            base.put("alreadyResearched", true).put("researched", true)
+                    .put("costWaived", true).put("deducted", Jval.newArray());
+            return finishDone("research", request, base);
+        }
+        if (node != null && node.parent != null && node.parent.content != null) {
+            UnlockableContent parent = node.parent.content;
+            if (!parent.unlockedNowHost() && !isExplicitlyResearched(parent)) {
+                throw new ApiException(422, "prerequisite_locked",
+                        "Requires prerequisite research first: " + parent.name);
+            }
+        }
+        ItemStack[] costs = node != null && node.requirements != null && node.requirements.length > 0
+                ? node.requirements : content.researchRequirements();
+        Jval required = stacksJson(costs);
+        Jval deducted = Jval.newArray();
+        boolean waived = !campaign || infinite;
+        if (!waived && costs != null && costs.length > 0) {
+            Team team = assistant != null && assistant.team != null
+                    ? assistant.team : Vars.state.rules.defaultTeam;
+            CoreBuild core = teamCore(team);
+            if (core == null) throw new ApiException(409, "no_core", "No team core available for research cost");
+            if (core.items == null) throw new ApiException(409, "no_core_items", "Core has no item storage");
+            for (ItemStack stack : costs) {
+                if (stack == null || stack.item == null || stack.amount <= 0) continue;
+                int have = core.items.get(stack.item);
+                if (have < stack.amount) {
+                    throw new ApiException(422, "insufficient_resources",
+                            "Research requires " + stack.amount + " " + stack.item.name
+                                    + " but core has " + have);
+                }
+            }
+            for (ItemStack stack : costs) {
+                if (stack == null || stack.item == null || stack.amount <= 0) continue;
+                core.items.remove(stack.item, stack.amount);
+                deducted.add(Jval.newObject().put("item", stack.item.name).put("amount", stack.amount));
+            }
+        }
+        try {
+            content.unlock();
+        } catch (Throwable ignored) {
+            content.quietUnlock();
+        }
+        try {
+            if (Vars.state.rules.researched != null) Vars.state.rules.researched.add(content);
+        } catch (Throwable ignored) {
+        }
+        if (node != null && node.finishedRequirements != null) {
+            for (ItemStack stack : node.finishedRequirements) {
+                if (stack != null) stack.amount = 0;
+            }
+        }
+        base.put("alreadyResearched", false)
+                .put("researched", isExplicitlyResearched(content))
+                .put("unlocked", content.unlockedNowHost())
+                .put("costWaived", waived)
+                .put("required", required)
+                .put("deducted", deducted);
+        addEvent("tech.researched", Jval.newObject()
+                .put("content", content.name)
+                .put("sandbox", !campaign)
+                .put("costWaived", waived));
+        return finishDone("research", request, base);
+    }
+
+    private Jval createSetFactoryPlan(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        Building building = resolveBuilding(request, false);
+        if (building.team != assistant.team) {
+            throw new ApiException(422, "wrong_team", "Cannot configure another team's factory");
+        }
+        float distance = (float) Math.hypot(building.x() - assistant.x, building.y() - assistant.y);
+        if (distance > assistant.type.buildRange + Vars.tilesize * 2f) {
+            throw new ApiException(422, "out_of_range", "Factory is outside interaction range");
+        }
+        String unitName = request.has("unit") ? request.getString("unit", "") : "";
+        if (building instanceof UnitFactory.UnitFactoryBuild) {
+            UnitFactory.UnitFactoryBuild f = (UnitFactory.UnitFactoryBuild) building;
+            UnitFactory block = (UnitFactory) building.block;
+            int index = -1;
+            if (request.has("plan")) index = request.getInt("plan", -1);
+            else if (request.has("tier")) index = request.getInt("tier", -1);
+            else if (!unitName.isEmpty()) {
+                for (int i = 0; i < block.plans.size; i++) {
+                    UnitFactory.UnitPlan p = block.plans.get(i);
+                    if (p != null && p.unit != null && p.unit.name.equalsIgnoreCase(unitName)) {
+                        index = i;
+                        break;
+                    }
+                }
+                if (index < 0) {
+                    throw new ApiException(404, "unit_plan_not_found", "No unit plan named: " + unitName);
+                }
+            } else {
+                throw new ApiException(400, "bad_request", "Provide plan, tier or unit");
+            }
+            if (index < 0 || index >= block.plans.size) {
+                throw new ApiException(400, "bad_request", "Plan index out of range");
+            }
+            UnitFactory.UnitPlan plan = block.plans.get(index);
+            unitName = plan == null || plan.unit == null ? "" : plan.unit.name;
+            f.currentPlan = index;
+            f.noSleep();
+            Jval data = Jval.newObject()
+                    .put("buildingId", building.id)
+                    .put("block", building.block.name)
+                    .put("type", "unit_factory")
+                    .put("planIndex", index)
+                    .put("unit", unitName)
+                    .put("plans", factoryJson(building).get("plans"));
+            addEvent("factory.plan", data);
+            return finishDone("set_factory_plan", request, data);
+        }
+        if (building instanceof UnitAssembler.UnitAssemblerBuild) {
+            UnitAssembler.UnitAssemblerBuild f = (UnitAssembler.UnitAssemblerBuild) building;
+            UnitAssembler block = (UnitAssembler) building.block;
+            int index = -1;
+            if (request.has("plan")) index = request.getInt("plan", -1);
+            else if (request.has("tier")) index = request.getInt("tier", -1);
+            else if (!unitName.isEmpty()) {
+                for (int i = 0; i < block.plans.size; i++) {
+                    UnitAssembler.AssemblerUnitPlan p = block.plans.get(i);
+                    if (p != null && p.unit != null && p.unit.name.equalsIgnoreCase(unitName)) {
+                        index = i;
+                        break;
+                    }
+                }
+                if (index < 0) {
+                    throw new ApiException(404, "unit_plan_not_found", "No unit plan named: " + unitName);
+                }
+            } else {
+                throw new ApiException(400, "bad_request", "Provide plan, tier or unit");
+            }
+            if (index < 0 || index >= block.plans.size) {
+                throw new ApiException(400, "bad_request", "Plan index out of range");
+            }
+            UnitAssembler.AssemblerUnitPlan plan = block.plans.get(index);
+            unitName = plan == null || plan.unit == null ? "" : plan.unit.name;
+            f.currentTier = index;
+            f.noSleep();
+            Jval data = Jval.newObject()
+                    .put("buildingId", building.id)
+                    .put("block", building.block.name)
+                    .put("type", "unit_assembler")
+                    .put("planIndex", index)
+                    .put("currentTier", f.currentTier)
+                    .put("unit", unitName)
+                    .put("plans", factoryJson(building).get("plans"));
+            addEvent("factory.plan", data);
+            return finishDone("set_factory_plan", request, data);
+        }
+        if (building instanceof Reconstructor.ReconstructorBuild) {
+            throw new ApiException(422, "not_plan_configurable",
+                    "Reconstructor upgrade is derived from its payload unit; insert a unit payload instead");
+        }
+        throw new ApiException(422, "not_factory", "Building is not a unit factory/assembler/reconstructor");
+    }
+
+    private Jval createDebugDamageBuilding(Jval request) throws ApiException {
+        requireGame();
+        requireDebug();
+        Building building = resolveBuilding(request, false);
+        float amount = request.has("amount") ? request.getFloat("amount", 1f)
+                : (request.has("damage") ? request.getFloat("damage", 1f) : 1f);
+        if (!Float.isFinite(amount) || amount <= 0f) {
+            throw new ApiException(400, "bad_request", "damage amount must be a positive finite number");
+        }
+        float before = building.health;
+        building.damage(amount);
+        Jval data = Jval.newObject()
+                .put("buildingId", building.id)
+                .put("block", building.block == null ? "" : building.block.name)
+                .put("x", building.tileX())
+                .put("y", building.tileY())
+                .put("damage", round2(amount))
+                .put("healthBefore", round2(before))
+                .put("health", round2(building.health))
+                .put("maxHealth", round2(building.maxHealth))
+                .put("destroyed", building.dead || building.health <= 0f);
+        return finishDone("damage_building", request, data);
+    }
+
+    private Jval createDebugSetHealth(Jval request) throws ApiException {
+        requireGame();
+        requireDebug();
+        Building building = resolveBuilding(request, false);
+        if (!request.has("health")) throw new ApiException(400, "bad_request", "Missing field: health");
+        float value = request.getFloat("health", building.health);
+        if (!Float.isFinite(value) || value <= 0f || value > building.maxHealth) {
+            throw new ApiException(400, "bad_request",
+                    "health must be > 0 and <= maxHealth (" + building.maxHealth + ")");
+        }
+        building.health = value;
+        building.healthChanged();
+        Jval data = Jval.newObject()
+                .put("buildingId", building.id)
+                .put("block", building.block == null ? "" : building.block.name)
+                .put("x", building.tileX())
+                .put("y", building.tileY())
+                .put("health", round2(building.health))
+                .put("maxHealth", round2(building.maxHealth));
+        return finishDone("set_health", request, data);
     }
 
     private Jval createBuild(Jval request) throws ApiException {
@@ -2616,7 +3215,7 @@ public final class GameBridge {
         int until = request.has("untilAmount") ? Math.max(1, request.getInt("untilAmount", 1)) : 1;
         int timeoutTicks = request.has("timeoutTicks")
                 ? Math.max(0, Math.min(7200, request.getInt("timeoutTicks", 1200))) : 1200;
-        cancelOps(new String[]{"move_to", "follow", "attack", "mine"}, "superseded", "Superseded by a newer mine");
+        cancelOps(new String[]{"move_to", "follow", "attack", "mine", "repair"}, "superseded", "Superseded by a newer mine");
         if (controller != null) controller.stop();
         assistant.mineTile(target);
         assistant.mineTimer(0f);
@@ -2656,6 +3255,9 @@ public final class GameBridge {
                         break;
                     case "schematic_place":
                         updateSchematicPlace(op, tick);
+                        break;
+                    case "repair":
+                        updateRepair(op, tick);
                         break;
                     default:
                         break;
@@ -2888,6 +3490,9 @@ public final class GameBridge {
                 if (controller != null) controller.stopShooting();
                 break;
             case "follow":
+                if (controller != null) controller.stop();
+                break;
+            case "repair":
                 if (controller != null) controller.stop();
                 break;
             case "mine":

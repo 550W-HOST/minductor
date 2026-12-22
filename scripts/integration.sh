@@ -7,10 +7,20 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLCHAIN_HOME="${MINDUCTOR_TOOLCHAIN_HOME:-$HOME/.local/share/minductor}"
 INT_ROOT="${MINDUCTOR_INTEGRATION_DIR:-$REPO_DIR/.minductor/integration}"
 
-JDK_HOME="$TOOLCHAIN_HOME/tools/jdk-17"
-SERVER_JAR="$TOOLCHAIN_HOME/mindustry/v160.8/server-release.jar"
-if [[ ! -x "$JDK_HOME/bin/java" || ! -f "$SERVER_JAR" ]]; then
-  echo "[integration] toolchain missing; run scripts/bootstrap.sh first" >&2
+# Local layout uses $TOOLCHAIN_HOME/tools/jdk-17; CI (setup-java) can provide
+# JAVA_HOME instead. Both JDK layouts are supported.
+if [[ -x "$TOOLCHAIN_HOME/tools/jdk-17/bin/java" ]]; then
+  JDK_HOME="$TOOLCHAIN_HOME/tools/jdk-17"
+elif [[ -n "${MINDUCTOR_JAVA_HOME:-}" && -x "$MINDUCTOR_JAVA_HOME/bin/java" ]]; then
+  JDK_HOME="$MINDUCTOR_JAVA_HOME"
+elif [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]]; then
+  JDK_HOME="$JAVA_HOME"
+else
+  JDK_HOME="$TOOLCHAIN_HOME/tools/jdk-17"
+fi
+SERVER_JAR="${MINDUCTOR_SERVER_JAR:-$TOOLCHAIN_HOME/mindustry/v160.8/server-release.jar}"
+if [[ ! -x "$JDK_HOME/bin/java" || ! -x "$JDK_HOME/bin/javac" || ! -f "$SERVER_JAR" ]]; then
+  echo "[integration] toolchain missing (JDK=$JDK_HOME server=$SERVER_JAR); run scripts/bootstrap.sh first" >&2
   exit 1
 fi
 

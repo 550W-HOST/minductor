@@ -8,6 +8,14 @@ bootstrap:
 build:
     cargo build --workspace
 
+# Check Rust formatting.
+fmt:
+    cargo fmt --all -- --check
+
+# Run clippy with warnings denied.
+clippy:
+    cargo clippy --workspace --all-targets -- -D warnings
+
 # Run workspace tests.
 test:
     cargo test --workspace
@@ -26,6 +34,13 @@ smoke:
 
 # Run the full isolated end-to-end integration suite (starts its own server).
 integration:
+    ./scripts/integration.sh
+
+# Run the full CI gate locally (fmt, clippy, tests, isolated integration).
+ci:
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace
     ./scripts/integration.sh
 
 # Build release binaries and install them into ~/.local/bin (or MINDUCTOR_INSTALL_DIR).

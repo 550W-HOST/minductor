@@ -237,6 +237,14 @@ public final class BridgeServer {
             exchange.sendJson(200, bridge.logicProcessorJson(parseId(rest, "processor")));
             return;
         }
+        if (path.equals("/v1/frame")) {
+            requireMethod(method, "GET");
+            String format = request.param("format", "png");
+            int width = request.paramInt("width", 0);
+            int height = request.paramInt("height", 0);
+            exchange.sendJson(200, bridge.frameJson(format, width, height));
+            return;
+        }
         if (path.equals("/v1/actions")) {
             if ("GET".equals(method)) {
                 exchange.sendJson(200, bridge.actionsList());

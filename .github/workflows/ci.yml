@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  MINDUCTOR_TOOLCHAIN_HOME: ${{ github.workspace }}/.ci-toolchain
+  SERVER_JAR_SHA256: faeaf247a8b622de940181a96cb21cb20692d3c3da4e8ac3f79cb4af5059aa6c
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download Mindustry v160.8 server jar
+        run: |
+          set -euo pipefail
+          mkdir -p "$MINDUCTOR_TOOLCHAIN_HOME/mindustry/v160.8"
+          jar="$MINDUCTOR_TOOLCHAIN_HOME/mindustry/v160.8/server-release.jar"
+          curl -fL --retry 3 --connect-timeout 20 \
+            -o "$jar" \
+            "https://github.com/Anuken/Mindustry/releases/download/v160.8/server-release.jar" \
+            || curl -fL --retry 3 --connect-timeout 20 \
+              -o "$jar" \
+              "https://gh-proxy.com/https://github.com/Anuken/Mindustry/releases/download/v160.8/server-release.jar"
+          echo "$SERVER_JAR_SHA256  $jar" | sha256sum -c -
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --workspace
+
+      - name: Build mod and run isolated end-to-end integration
+        run: bash scripts/integration.sh
+
+      - name: Upload integration artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-artifacts
+          path: |
+            .minductor/integration/artifacts/
+            .minductor/integration/dev/logs/
+          if-no-files-found: ignore

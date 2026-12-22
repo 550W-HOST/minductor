@@ -1,4 +1,6 @@
-//! Minductor daemon: tool registry, filtering, dispatch and streaming proxy.
+//! Minductor daemon: tool registry, filtering, dispatch, event hub and streaming.
+
+mod events;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -7,7 +9,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use futures_util::StreamExt;
 use minductor_client::{ClientError, DaemonClient, ModClient};
 use minductor_protocol::{
     default_bridge_discovery, default_daemon_discovery, ApiErrorBody, ApiErrorInfo,
@@ -49,6 +50,7 @@ struct AppState {
     token: String,
     started: Instant,
     version: &'static str,
+    hub: Arc<events::EventHub>,
 }
 
 #[derive(Debug)]
@@ -503,6 +505,50 @@ fn build_registry() -> Vec<ToolSpec> {
             vec![json!({"amount": 5})],
         ),
         spec(
+            "action.repair", "action", "Repair a damaged friendly building",
+            "Moves the assistant into interaction range and repairs a damaged same-team building using the game's native healing until full health, timeout or cancellation.",
+            "write",
+            schema_object(
+                json!({
+                    "buildingId": prop("integer", "Building id"),
+                    "x": prop("integer", "Tile x of the building"),
+                    "y": prop("integer", "Tile y of the building"),
+                    "timeoutTicks": {"type": "integer", "default": 1200}
+                }),
+                vec![],
+            ),
+            vec![json!({"buildingId": 210}), json!({"x": 112, "y": 73, "timeoutTicks": 600})],
+        ),
+        spec(
+            "action.research", "action", "Research/unlock a tech tree content",
+            "Validates tech-tree parent prerequisite and research cost, unlocks content and records research. In sandbox/infinite-resource rules the cost is waived; returns explicit costWaived/deducted fields.",
+            "write",
+            schema_object(
+                json!({
+                    "name": prop("string", "Content name, e.g. conveyor, router, duo")
+                }),
+                vec!["name"],
+            ),
+            vec![json!({"name": "conveyor"})],
+        ),
+        spec(
+            "action.set_factory_plan", "action", "Set unit factory/assembler production plan",
+            "Selects the current production plan of a UnitFactory or UnitAssembler by index/tier or unit type name; Reconstructor explains that upgrades follow payload units.",
+            "write",
+            schema_object(
+                json!({
+                    "buildingId": prop("integer", "Building id"),
+                    "x": prop("integer", "Tile x of the factory"),
+                    "y": prop("integer", "Tile y of the factory"),
+                    "plan": prop("integer", "Plan index"),
+                    "tier": prop("integer", "Assembler tier index"),
+                    "unit": prop("string", "Unit type name to select")
+                }),
+                vec![],
+            ),
+            vec![json!({"buildingId": 42, "unit": "dagger"}), json!({"x": 114, "y": 73, "plan": 0})],
+        ),
+        spec(
             "military.attack", "military", "Attack a unit, building or position",
             "Orders the assistant to attack a target unitId or buildingId, or fire at tile coordinates x,y. Operation completes when the target is destroyed (or when timeout elapses for position fire).",
             "write",
@@ -660,6 +706,36 @@ fn build_registry() -> Vec<ToolSpec> {
             vec![json!({"type": "dagger", "team": "crux", "x": 100, "y": 73})],
         ),
         spec(
+            "debug.damage_building", "debug", "Damage a building (debug)",
+            "Applies native damage to a building for repair/healing tests. Requires MINDUCTOR_ENABLE_DEBUG=1.",
+            "write",
+            schema_object(
+                json!({
+                    "buildingId": prop("integer", "Building id"),
+                    "x": prop("integer", "Tile x"),
+                    "y": prop("integer", "Tile y"),
+                    "amount": {"type": "number", "default": 1}
+                }),
+                vec![],
+            ),
+            vec![json!({"buildingId": 42, "amount": 10})],
+        ),
+        spec(
+            "debug.set_health", "debug", "Set a building's health (debug)",
+            "Directly sets building health (1..maxHealth) for repair tests. Requires MINDUCTOR_ENABLE_DEBUG=1.",
+            "write",
+            schema_object(
+                json!({
+                    "buildingId": prop("integer", "Building id"),
+                    "x": prop("integer", "Tile x"),
+                    "y": prop("integer", "Tile y"),
+                    "health": prop("number", "New health value")
+                }),
+                vec!["health"],
+            ),
+            vec![json!({"buildingId": 42, "health": 10})],
+        ),
+        spec(
             "game.get_waves", "game", "Get wave configuration",
             "Returns wave state and the current spawn groups (type, begin/end wave, spacing, max, unit amount, team, effect/payloads).",
             "read",
@@ -757,11 +833,18 @@ fn build_registry() -> Vec<ToolSpec> {
             vec![json!({"w": 40, "h": 30, "format": "ascii"}), json!({"format": "png", "scale": 10})],
         ),
         spec(
-            "view.get_frame", "view", "Get real desktop frame (unsupported headless)",
-            "Returns an unsupported error in headless mode; real frames require the desktop mod with a renderer.",
+            "view.get_frame", "view", "Capture desktop framebuffer (PNG/JPEG/RGBA)",
+            "Captures the live framebuffer via the desktop mod (libGDX ScreenUtils/Pixmap). Headless servers return 501 unsupported; desktop capture requires an active GL context and is not exercised in headless CI.",
             "read",
-            schema_object(json!({}), vec![]),
-            vec![json!({})],
+            schema_object(
+                json!({
+                    "format": {"type": "string", "enum": ["png", "jpeg", "rgba"], "default": "png"},
+                    "width": {"type": "integer", "description": "Optional output width (clamped 1..4096)"},
+                    "height": {"type": "integer", "description": "Optional output height (clamped 1..4096)"}
+                }),
+                vec![],
+            ),
+            vec![json!({"format": "png"}), json!({"format": "rgba", "width": 640, "height": 360})],
         ),
     ]
 }
@@ -1023,7 +1106,8 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
             "version": state.version,
             "uptimeSeconds": uptime
         },
-        "mod": mod_info
+        "mod": mod_info,
+        "events": state.hub.snapshot_status()
     }))
 }
 
@@ -1167,7 +1251,7 @@ fn canonical_tool_name(tools: &[ToolSpec], name: &str) -> String {
     name.to_string()
 }
 
-async fn handle_call(State(_state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+async fn handle_call(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
     let request: ToolCallRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -1229,7 +1313,7 @@ async fn handle_call(State(_state): State<Arc<AppState>>, body: axum::body::Byte
             false,
         );
     }
-    match dispatch(&spec.name, &args).await {
+    match dispatch(&spec.name, &args, &state.hub).await {
         Ok(result) => {
             json_ok(serde_json::to_value(result).unwrap_or_else(|_| json!({"ok": false})))
         }
@@ -1237,47 +1321,38 @@ async fn handle_call(State(_state): State<Arc<AppState>>, body: axum::body::Byte
     }
 }
 
-async fn handle_events(Query(q): Query<EventsQuery>) -> Response {
-    let client = match ModClient::from_env() {
-        Ok(c) => c,
-        Err(e) => return ToolError::from(e).into_response(),
-    };
+async fn handle_events(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<EventsQuery>,
+) -> Response {
     let since = q.since.unwrap_or(-1);
     let timeout_ms = q.timeout_ms.unwrap_or(0);
     let max = q.max.unwrap_or(100);
-    match client
-        .events(since, q.types.as_deref().unwrap_or(""), timeout_ms, max)
-        .await
-    {
-        Ok(v) => json_ok(v),
-        Err(e) => ToolError::from(e).into_response(),
-    }
+    let value = state
+        .hub
+        .batch(since, q.types.as_deref().unwrap_or(""), timeout_ms, max)
+        .await;
+    json_ok(value)
 }
 
-async fn handle_stream(Query(q): Query<StreamQuery>) -> Response {
-    let client = match ModClient::from_env() {
-        Ok(c) => c,
-        Err(e) => return ToolError::from(e).into_response(),
-    };
-    let resp = match client
-        .open_stream(
-            q.since.unwrap_or(-1),
-            q.types.as_deref().unwrap_or(""),
-            q.heartbeat_ms.unwrap_or(10000),
-            q.max_seconds.unwrap_or(0),
-        )
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return ToolError::from(e).into_response(),
-    };
-    let stream = resp
-        .bytes_stream()
-        .map(|item| item.map_err(|e| std::io::Error::other(e.to_string())));
+async fn handle_stream(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<StreamQuery>,
+) -> Response {
+    let rx = state.hub.spawn_stream(
+        q.since.unwrap_or(-1),
+        q.types.as_deref().unwrap_or(""),
+        q.heartbeat_ms.unwrap_or(10000),
+        q.max_seconds.unwrap_or(0),
+    );
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
+        .header("X-Minductor-Event-Hub", "1")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| {
             error_response(
@@ -1408,7 +1483,11 @@ fn state_summary(state: &Value) -> String {
     s
 }
 
-async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
+async fn dispatch(
+    name: &str,
+    args: &Value,
+    hub: &Arc<events::EventHub>,
+) -> Result<ToolResult, ToolError> {
     match name {
         "session.ping" => {
             let data = json!({
@@ -1418,7 +1497,11 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
                 "protocolVersion": PROTOCOL_VERSION
             });
             Ok(ToolResult::new(
-                format!("pong from minductord {} (pid {})", MINDUCTOR_VERSION, std::process::id()),
+                format!(
+                    "pong from minductord {} (pid {})",
+                    MINDUCTOR_VERSION,
+                    std::process::id()
+                ),
                 data,
             ))
         }
@@ -1453,7 +1536,9 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let overlay = tile.get("overlay").and_then(|v| v.as_str()).unwrap_or("");
             let solid = tile.get("solid").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(ToolResult::new(
-                format!("Tile ({x},{y}) floor={floor} overlay={overlay} block={block} solid={solid}"),
+                format!(
+                    "Tile ({x},{y}) floor={floor} overlay={overlay} block={block} solid={solid}"
+                ),
                 tile,
             ))
         }
@@ -1467,9 +1552,21 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let units = arg_bool(args, "units").unwrap_or(true);
             let modc = get_mod().await?;
             let area = modc.area(x, y, w, h, tiles, buildings, units).await?;
-            let tc = area.get("tiles").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-            let bc = area.get("buildings").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-            let uc = area.get("units").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            let tc = area
+                .get("tiles")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let bc = area
+                .get("buildings")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let uc = area
+                .get("units")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
             Ok(ToolResult::new(
                 format!("Area ({x},{y}) {w}x{h}: {tc} tiles, {bc} buildings, {uc} units"),
                 area,
@@ -1542,7 +1639,10 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let cname = req_str(args, "name")?;
             let modc = get_mod().await?;
             let data = modc.content_get(&ctype, &cname).await?;
-            let loc = data.get("localizedName").and_then(|v| v.as_str()).unwrap_or("");
+            let loc = data
+                .get("localizedName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let kind = data.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             Ok(ToolResult::new(
                 format!("Content {kind} {cname} ({loc})"),
@@ -1557,7 +1657,9 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             if let Some(v) = arg_f64(args, "tolerance") {
                 body.insert("tolerance".into(), json!(v));
             }
-            if let Some(v) = arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks")) {
+            if let Some(v) =
+                arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks"))
+            {
                 body.insert("timeoutTicks".into(), json!(v));
             }
             let modc = get_mod().await?;
@@ -1586,7 +1688,9 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
                     body.insert("config".into(), c.clone());
                 }
             }
-            if let Some(t) = arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks")) {
+            if let Some(t) =
+                arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks"))
+            {
                 body.insert("timeoutTicks".into(), json!(t));
             }
             let modc = get_mod().await?;
@@ -1604,7 +1708,9 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             body.insert("kind".into(), json!("deconstruct"));
             body.insert("x".into(), json!(x));
             body.insert("y".into(), json!(y));
-            if let Some(t) = arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks")) {
+            if let Some(t) =
+                arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks"))
+            {
                 body.insert("timeoutTicks".into(), json!(t));
             }
             let modc = get_mod().await?;
@@ -1622,10 +1728,13 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             body.insert("kind".into(), json!("mine"));
             body.insert("x".into(), json!(x));
             body.insert("y".into(), json!(y));
-            if let Some(v) = arg_i64(args, "untilAmount").or_else(|| arg_i64(args, "until_amount")) {
+            if let Some(v) = arg_i64(args, "untilAmount").or_else(|| arg_i64(args, "until_amount"))
+            {
                 body.insert("untilAmount".into(), json!(v));
             }
-            if let Some(t) = arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks")) {
+            if let Some(t) =
+                arg_i64(args, "timeoutTicks").or_else(|| arg_i64(args, "timeout_ticks"))
+            {
                 body.insert("timeoutTicks".into(), json!(t));
             }
             let modc = get_mod().await?;
@@ -1672,7 +1781,10 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let modc = get_mod().await?;
             let data = modc.actions().await?;
             let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("{count} operations recorded"), data))
+            Ok(ToolResult::new(
+                format!("{count} operations recorded"),
+                data,
+            ))
         }
         "events.watch" => {
             let since = arg_i64(args, "since").unwrap_or(-1);
@@ -1689,8 +1801,7 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
                 .or_else(|| arg_i64(args, "timeout_ms"))
                 .unwrap_or(1000);
             let max = arg_i64(args, "max").unwrap_or(100);
-            let modc = get_mod().await?;
-            let data = modc.events(since, &types, timeout_ms, max).await?;
+            let data = hub.batch(since, &types, timeout_ms, max).await;
             let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
             let latest = data.get("latestSeq").and_then(|v| v.as_i64()).unwrap_or(0);
             let gap = data.get("gap").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1707,7 +1818,10 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
             let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-            Ok(ToolResult::new(format!("respawn queued as {op_id} (status {status})"), op))
+            Ok(ToolResult::new(
+                format!("respawn queued as {op_id} (status {status})"),
+                op,
+            ))
         }
         "action.configure" => {
             let config = args
@@ -1723,9 +1837,18 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let modc = get_mod().await?;
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
-            let block = op.pointer("/data/block").and_then(|v| v.as_str()).unwrap_or("?");
-            let cfg = op.pointer("/data/config").and_then(|v| v.as_str()).unwrap_or("?");
-            Ok(ToolResult::new(format!("configured {block} -> {cfg} ({op_id})"), op))
+            let block = op
+                .pointer("/data/block")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let cfg = op
+                .pointer("/data/config")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("configured {block} -> {cfg} ({op_id})"),
+                op,
+            ))
         }
         "action.withdraw" => {
             let item = req_str(args, "item")?;
@@ -1739,8 +1862,14 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let modc = get_mod().await?;
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
-            let amount = op.pointer("/data/amount").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("withdrew {amount} {item} ({op_id})"), op))
+            let amount = op
+                .pointer("/data/amount")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("withdrew {amount} {item} ({op_id})"),
+                op,
+            ))
         }
         "action.deposit" => {
             let mut body = Map::new();
@@ -1752,9 +1881,93 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let modc = get_mod().await?;
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
-            let item = op.pointer("/data/item").and_then(|v| v.as_str()).unwrap_or("?");
-            let amount = op.pointer("/data/amount").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("deposited {amount} {item} ({op_id})"), op))
+            let item = op
+                .pointer("/data/item")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let amount = op
+                .pointer("/data/amount")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("deposited {amount} {item} ({op_id})"),
+                op,
+            ))
+        }
+        "action.repair" => {
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("repair"));
+            copy_arg(args, &mut body, "buildingId", &["building_id"]);
+            copy_arg(args, &mut body, "x", &[]);
+            copy_arg(args, &mut body, "y", &[]);
+            copy_arg(args, &mut body, "timeoutTicks", &["timeout_ticks"]);
+            if body.get("buildingId").is_none()
+                && !(body.get("x").is_some() && body.get("y").is_some())
+            {
+                return Err(ToolError::input("provide buildingId or both x and y"));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("repair queued as {op_id} (status {status})"),
+                op,
+            ))
+        }
+        "action.research" => {
+            let name = arg_str(args, "name")
+                .or_else(|| arg_str(args, "content"))
+                .ok_or_else(|| ToolError::input("missing required argument: name"))?;
+            let modc = get_mod().await?;
+            let op = modc
+                .action(&json!({"kind": "research", "name": name}))
+                .await?;
+            let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            let waived = op
+                .pointer("/data/costWaived")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let already = op
+                .pointer("/data/alreadyResearched")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(ToolResult::new(
+                format!("research {name} -> {status} (costWaived={waived}, alreadyResearched={already})"),
+                op,
+            ))
+        }
+        "action.set_factory_plan" => {
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("set_factory_plan"));
+            copy_arg(args, &mut body, "buildingId", &["building_id"]);
+            copy_arg(args, &mut body, "x", &[]);
+            copy_arg(args, &mut body, "y", &[]);
+            copy_arg(args, &mut body, "plan", &[]);
+            copy_arg(args, &mut body, "tier", &[]);
+            copy_arg(args, &mut body, "unit", &[]);
+            if body.get("buildingId").is_none()
+                && !(body.get("x").is_some() && body.get("y").is_some())
+            {
+                return Err(ToolError::input("provide buildingId or both x and y"));
+            }
+            if body.get("plan").is_none()
+                && body.get("tier").is_none()
+                && body.get("unit").is_none()
+            {
+                return Err(ToolError::input("provide plan, tier or unit"));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let selected = op
+                .pointer("/data/unit")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("factory plan -> {selected} ({op_id})"),
+                op,
+            ))
         }
         "military.attack" => {
             let mut body = Map::new();
@@ -1768,13 +1981,18 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let has_building = body.get("buildingId").is_some();
             let has_xy = body.get("x").is_some() && body.get("y").is_some();
             if !has_unit && !has_building && !has_xy {
-                return Err(ToolError::input("provide unitId, buildingId, or both x and y"));
+                return Err(ToolError::input(
+                    "provide unitId, buildingId, or both x and y",
+                ));
             }
             let modc = get_mod().await?;
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
             let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-            Ok(ToolResult::new(format!("attack queued as {op_id} (status {status})"), op))
+            Ok(ToolResult::new(
+                format!("attack queued as {op_id} (status {status})"),
+                op,
+            ))
         }
         "military.follow" => {
             let unit_id = arg_i64(args, "unitId")
@@ -1789,7 +2007,10 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
             let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-            Ok(ToolResult::new(format!("follow #{unit_id} queued as {op_id} (status {status})"), op))
+            Ok(ToolResult::new(
+                format!("follow #{unit_id} queued as {op_id} (status {status})"),
+                op,
+            ))
         }
         "military.command_units" => {
             let command = req_str(args, "command")?;
@@ -1803,8 +2024,14 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let modc = get_mod().await?;
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
-            let count = op.pointer("/data/count").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("command {command} -> {count} unit(s) ({op_id})"), op))
+            let count = op
+                .pointer("/data/count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("command {command} -> {count} unit(s) ({op_id})"),
+                op,
+            ))
         }
         "military.set_stance" => {
             let stance = req_str(args, "stance")?;
@@ -1816,22 +2043,34 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let modc = get_mod().await?;
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
-            let count = op.pointer("/data/count").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("stance {stance} -> {count} unit(s) ({op_id})"), op))
+            let count = op
+                .pointer("/data/count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("stance {stance} -> {count} unit(s) ({op_id})"),
+                op,
+            ))
         }
         "logic.list_processors" => {
             let modc = get_mod().await?;
             let data = modc.logic_processors().await?;
             let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
             let total = data.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("Logic processors: {count} of {total}"), data))
+            Ok(ToolResult::new(
+                format!("Logic processors: {count} of {total}"),
+                data,
+            ))
         }
         "logic.get_processor" => {
             let id = req_i64(args, "id")?;
             let modc = get_mod().await?;
             let data = modc.logic_processor(id).await?;
             let code_len = data.get("codeLength").and_then(|v| v.as_i64()).unwrap_or(0);
-            let instructions = data.get("instructions").and_then(|v| v.as_i64()).unwrap_or(0);
+            let instructions = data
+                .get("instructions")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
             let links = data.get("links").and_then(|v| v.as_i64()).unwrap_or(0);
             Ok(ToolResult::new(
                 format!("Processor #{id}: codeLength={code_len} instructions={instructions} links={links}"),
@@ -1843,8 +2082,14 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let code = req_str(args, "code")?;
             let modc = get_mod().await?;
             let data = modc.logic_set_code(id, &code).await?;
-            let instructions = data.get("instructions").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("Loaded mlog into processor #{id}: {instructions} instructions"), data))
+            let instructions = data
+                .get("instructions")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Loaded mlog into processor #{id}: {instructions} instructions"),
+                data,
+            ))
         }
         "logic.validate_mlog" => {
             let code = req_str(args, "code")?;
@@ -1853,10 +2098,19 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let data = modc.logic_validate(&code, privileged).await?;
             let valid = data.get("valid").and_then(|v| v.as_bool()).unwrap_or(false);
             if valid {
-                let instructions = data.get("instructions").and_then(|v| v.as_i64()).unwrap_or(0);
-                Ok(ToolResult::new(format!("mlog valid: {instructions} instructions"), data))
+                let instructions = data
+                    .get("instructions")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                Ok(ToolResult::new(
+                    format!("mlog valid: {instructions} instructions"),
+                    data,
+                ))
             } else {
-                let error = data.get("error").and_then(|v| v.as_str()).unwrap_or("invalid mlog");
+                let error = data
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("invalid mlog");
                 Ok(ToolResult::new(format!("mlog invalid: {error}"), data))
             }
         }
@@ -1869,8 +2123,14 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let modc = get_mod().await?;
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
-            let total = op.pointer("/data/total").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("gave {item} (core total {total}, {op_id})"), op))
+            let total = op
+                .pointer("/data/total")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("gave {item} (core total {total}, {op_id})"),
+                op,
+            ))
         }
         "debug.spawn_unit" => {
             let mut body = Map::new();
@@ -1883,23 +2143,94 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let modc = get_mod().await?;
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
-            let count = op.pointer("/data/count").and_then(|v| v.as_i64()).unwrap_or(0);
-            let utype = op.pointer("/data/type").and_then(|v| v.as_str()).unwrap_or("?");
-            Ok(ToolResult::new(format!("spawned {count} {utype} ({op_id})"), op))
+            let count = op
+                .pointer("/data/count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let utype = op
+                .pointer("/data/type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            Ok(ToolResult::new(
+                format!("spawned {count} {utype} ({op_id})"),
+                op,
+            ))
+        }
+        "debug.damage_building" => {
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("damage_building"));
+            copy_arg(args, &mut body, "buildingId", &["building_id"]);
+            copy_arg(args, &mut body, "x", &[]);
+            copy_arg(args, &mut body, "y", &[]);
+            copy_arg(args, &mut body, "amount", &["damage"]);
+            if body.get("buildingId").is_none()
+                && !(body.get("x").is_some() && body.get("y").is_some())
+            {
+                return Err(ToolError::input("provide buildingId or both x and y"));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let health = op
+                .pointer("/data/health")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            Ok(ToolResult::new(
+                format!("damaged building -> health {health:.1} ({op_id})"),
+                op,
+            ))
+        }
+        "debug.set_health" => {
+            let health = req_f64(args, "health")?;
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("set_health"));
+            body.insert("health".into(), json!(health));
+            copy_arg(args, &mut body, "buildingId", &["building_id"]);
+            copy_arg(args, &mut body, "x", &[]);
+            copy_arg(args, &mut body, "y", &[]);
+            if body.get("buildingId").is_none()
+                && !(body.get("x").is_some() && body.get("y").is_some())
+            {
+                return Err(ToolError::input("provide buildingId or both x and y"));
+            }
+            let modc = get_mod().await?;
+            let op = modc.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
+            let now = op
+                .pointer("/data/health")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            Ok(ToolResult::new(
+                format!("set building health -> {now:.1} ({op_id})"),
+                op,
+            ))
         }
         "game.get_waves" => {
             let modc = get_mod().await?;
             let data = modc.waves().await?;
             let wave = data.get("wave").and_then(|v| v.as_i64()).unwrap_or(0);
-            let spawns = data.get("spawns").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-            Ok(ToolResult::new(format!("Wave {wave}, {spawns} spawn groups"), data))
+            let spawns = data
+                .get("spawns")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Wave {wave}, {spawns} spawn groups"),
+                data,
+            ))
         }
         "game.get_rules" => {
             let modc = get_mod().await?;
             let data = modc.rules().await?;
             let mode = data.get("mode").and_then(|v| v.as_str()).unwrap_or("?");
-            let infinite = data.get("infiniteResources").and_then(|v| v.as_bool()).unwrap_or(false);
-            Ok(ToolResult::new(format!("Rules: mode={mode} infiniteResources={infinite}"), data))
+            let infinite = data
+                .get("infiniteResources")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(ToolResult::new(
+                format!("Rules: mode={mode} infiniteResources={infinite}"),
+                data,
+            ))
         }
         "content.tech_tree" => {
             let query = arg_str(args, "query").unwrap_or_default();
@@ -1909,7 +2240,10 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let data = modc.tech_tree(&query, limit, offset).await?;
             let total = data.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
             let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("Tech tree query '{query}': showing {count} of {total}"), data))
+            Ok(ToolResult::new(
+                format!("Tech tree query '{query}': showing {count} of {total}"),
+                data,
+            ))
         }
         "schematic.info" => {
             let base64 = req_str(args, "base64")?;
@@ -1922,7 +2256,10 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let w = data.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
             let h = data.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
             let count = data.get("tileCount").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("Schematic '{name}' {w}x{h}, {count} tiles"), data))
+            Ok(ToolResult::new(
+                format!("Schematic '{name}' {w}x{h}, {count} tiles"),
+                data,
+            ))
         }
         "schematic.export" => {
             let x = req_i64(args, "x")?;
@@ -1937,7 +2274,13 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
                 .await?;
             let count = data.get("tileCount").and_then(|v| v.as_i64()).unwrap_or(0);
             let b64 = data.get("base64").and_then(|v| v.as_str()).unwrap_or("");
-            Ok(ToolResult::new(format!("Exported schematic: {count} tiles, base64 {} chars", b64.len()), data))
+            Ok(ToolResult::new(
+                format!(
+                    "Exported schematic: {count} tiles, base64 {} chars",
+                    b64.len()
+                ),
+                data,
+            ))
         }
         "schematic.place" => {
             let base64 = req_str(args, "base64")?;
@@ -1955,15 +2298,24 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let op = modc.action(&Value::Object(body)).await?;
             let op_id = op.get("opId").and_then(|v| v.as_str()).unwrap_or("?");
             let status = op.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-            let count = op.pointer("/data/tileCount").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("schematic.place ({count} tiles) queued as {op_id} (status {status})"), op))
+            let count = op
+                .pointer("/data/tileCount")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("schematic.place ({count} tiles) queued as {op_id} (status {status})"),
+                op,
+            ))
         }
         "logic.list_memories" => {
             let modc = get_mod().await?;
             let data = modc.logic_memories().await?;
             let count = data.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
             let total = data.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(ToolResult::new(format!("Memory buildings: {count} of {total}"), data))
+            Ok(ToolResult::new(
+                format!("Memory buildings: {count} of {total}"),
+                data,
+            ))
         }
         "logic.read_memory" => {
             let id = req_i64(args, "id")?;
@@ -1989,14 +2341,77 @@ async fn dispatch(name: &str, args: &Value) -> Result<ToolResult, ToolError> {
             let value = req_f64(args, "value")?;
             let modc = get_mod().await?;
             let data = modc.logic_write_memory(id, index, value).await?;
-            Ok(ToolResult::new(format!("Memory #{id}[{index}] = {value}"), data))
+            Ok(ToolResult::new(
+                format!("Memory #{id}[{index}] = {value}"),
+                data,
+            ))
         }
         "view.render_map" => render_map(args).await,
-        "view.get_frame" => Err(ToolError::unsupported(
-            "view.get_frame is unsupported in this build: real desktop frames require the desktop Mindustry mod with a renderer; the current bridge is headless. Use view.render_map for a schematic instead.",
-        )),
+        "view.get_frame" => get_frame(args).await,
         other => Err(ToolError::not_found(format!("No such tool: {other}"))),
     }
+}
+
+fn frame_result_from_mod(data: Value) -> Result<ToolResult, ToolError> {
+    let mime = data
+        .get("mimeType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("image/png")
+        .to_string();
+    let encoded = data
+        .get("data")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::internal("frame response is missing base64 data"))?
+        .to_string();
+    let width = data.get("width").and_then(|v| v.as_u64()).map(|v| v as u32);
+    let height = data
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    let bytes = data.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let format = data.get("format").and_then(|v| v.as_str()).unwrap_or("png");
+    let mut result = ToolResult::new(
+        format!(
+            "Captured desktop frame {format} {}x{} ({mime}, {bytes} bytes)",
+            width.unwrap_or(0),
+            height.unwrap_or(0)
+        ),
+        data,
+    );
+    if mime.starts_with("image/") {
+        result = result.with_image(ToolImage {
+            mime_type: mime,
+            data: encoded,
+            width,
+            height,
+        });
+    }
+    Ok(result)
+}
+
+async fn get_frame(args: &Value) -> Result<ToolResult, ToolError> {
+    let format = arg_str(args, "format").unwrap_or_else(|| "png".into());
+    if !matches!(
+        format.to_ascii_lowercase().as_str(),
+        "png" | "jpeg" | "jpg" | "rgba" | "raw"
+    ) {
+        return Err(ToolError::input(format!(
+            "unknown frame format '{format}' (expected png, jpeg or rgba)"
+        )));
+    }
+    let width = arg_i64(args, "width").and_then(|v| (v > 0).then_some(v as u32));
+    let height = arg_i64(args, "height").and_then(|v| (v > 0).then_some(v as u32));
+    let modc = get_mod().await?;
+    let data = match modc.frame(&format, width, height).await {
+        Ok(v) => v,
+        Err(ClientError::Api {
+            status: 501,
+            message,
+            ..
+        }) => return Err(ToolError::unsupported(message)),
+        Err(e) => return Err(ToolError::from(e)),
+    };
+    frame_result_from_mod(data)
 }
 
 async fn render_map(args: &Value) -> Result<ToolResult, ToolError> {
@@ -2234,10 +2649,18 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         disc_path.display()
     );
 
+    let hub = events::EventHub::new();
+    {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            events::run_upstream(hub).await;
+        });
+    }
     let state = Arc::new(AppState {
         token: token.clone(),
         started: Instant::now(),
         version: MINDUCTOR_VERSION,
+        hub,
     });
 
     let app = Router::new()
@@ -2293,4 +2716,42 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     let _ = DaemonClient::from_discovery;
     serve_result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_result_builds_tool_image_for_png() {
+        let data = json!({
+            "format": "png", "mimeType": "image/png", "encoding": "base64",
+            "data": "iVBORw0KGgo=", "bytes": 8, "width": 320, "height": 180
+        });
+        let result = frame_result_from_mod(data).expect("frame result");
+        let image = result.image.expect("image");
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.width, Some(320));
+        assert_eq!(image.height, Some(180));
+        assert_eq!(image.data, "iVBORw0KGgo=");
+        assert!(result.text.contains("320x180"));
+    }
+
+    #[test]
+    fn frame_result_keeps_raw_rgba_without_image_block() {
+        let data = json!({
+            "format": "rgba", "mimeType": "application/octet-stream",
+            "data": "AAAAAAA=", "bytes": 4, "width": 1, "height": 1
+        });
+        let result = frame_result_from_mod(data).expect("frame result");
+        assert!(result.image.is_none());
+        assert_eq!(result.data["format"], "rgba");
+    }
+
+    #[test]
+    fn frame_result_rejects_missing_data() {
+        let err = frame_result_from_mod(json!({"format": "png"})).unwrap_err();
+        assert_eq!(err.status, 500);
+        assert_eq!(err.code, "internal_error");
+    }
 }

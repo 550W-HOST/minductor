@@ -24,7 +24,7 @@ Mindustry mod (game thread dispatcher + HTTP bridge)
 每层职责：
 
 1. **mod（Java）**：唯一能安全访问游戏状态的地方。所有查询与写动作都被投递到游戏线程（`GameBridge.call`），HTTP 线程只负责鉴权、解析、等待结果与流式输出。维护事件环形缓冲、操作表、discovery 文件。
-2. **daemon（Rust）**：面向 agent 的高层能力层。维护 canonical 工具注册表、关键词搜索、profile/include/exclude 权限过滤、参数校验与工具结果包装、`view.render_map` 渲染、`/v1/events` 与 `/v1/stream` 代理。daemon 不持久化游戏状态，可随时重启。
+2. **daemon（Rust）**：面向 agent 的高层能力层。维护 canonical 工具注册表、关键词搜索、profile/include/exclude 权限过滤、参数校验与工具结果包装、`view.render_map` 渲染、daemon 事件 hub（单上游 + ring buffer + 多订阅 fan-out），以及桌面帧 `view.get_frame` 解析。daemon 不持久化游戏状态，可随时重启。
 3. **client（Rust）**：访问 mod 与 daemon 的强类型 HTTP 客户端，包含 `ensure_daemon` 自动拉起逻辑。
 4. **CLI / MCP**：两种消费入口。CLI 面向人类/脚本，MCP 面向 agent 上下文。
 
@@ -81,6 +81,8 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 | `GET /v1/tech?query=&limit=&offset=` | 科技树节点查询（content/需求/目标/children/parent/planet/unlocked） |
 | `GET /v1/waves` | 波次状态与 `Rules.spawns` 的 SpawnGroup 列表 |
 | `GET /v1/rules` | 规则快照（波次/单位上限/速度/模式/队伍/paused 等） |
+| `GET /v1/tech` | 科技树节点（新增 `researched` 显式研究状态、`alwaysUnlocked`、`unlocked` 等） |
+| `GET /v1/frame?format=png\|jpeg\|rgba&width=&height=` | 桌面 mod framebuffer 抓帧（headless 返回 501 unsupported）；返回 format/mimeType/data(base64)/bytes/width/height/sourceWidth/sourceHeight |
 
 约束：area 的 `w,h > 0` 且必须在地图内，`w*h <= 32768`（`MAX_AREA_TILES`）；tile 越界返回 404；游戏线程等待超时返回 503 `game_timeout`。
 
@@ -102,6 +104,10 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 - `set_stance {stance, unitIds?, team?}`：holdPosition/stop/holdFire/pursueTarget/patrol/ram/boost/mineAuto，通过 `CommandAI.setStance` 应用。
 - `respawn {coreId?}`：移除旧 assistant 并在指定/默认 core（需 allowSpawn）生成新 body；相关运动/战斗/mine op 标记 `assistant_respawned`。
 - `give {item, amount?}`、`spawn_unit {type?, team?, x?, y?, count?}`：仅当服务器环境变量 `MINDUCTOR_ENABLE_DEBUG=1` 时允许；单位生成使用 AIController，默认 crux dagger。
+- `repair {buildingId?|x,y, timeoutTicks?}`：同队受损建筑修复；assistant 移动到 `buildRange` 内并调用原生 `Building.heal()`，以 `buildSpeed * buildSpeedMultiplier * rules.buildSpeed(team)` 计算速率，直到回满/超时/取消；已满血立即返回 `alreadyFull`。
+- `research {name}`：查找内容与 TechNode，校验父节点前置（campaign 下要求已解锁/已研究，sandbox 下内容视为可用），按 `node.requirements`/`content.researchRequirements()` 计算成本；campaign 且非 infiniteResources 时从 core 扣除资源，sandbox/infiniteResources 时 `costWaived=true`；调用 `UnlockableContent.unlock()`、加入 `rules.researched`，并触发 `tech.researched` 事件；重复调用返回 `alreadyResearched`。
+- `set_factory_plan {buildingId?|x,y, plan?|tier?|unit?}`：为 `UnitFactory`/`UnitAssembler` 选择生产计划（index/tier 或 unit 名）；Reconstructor 返回 `not_plan_configurable`（升级由 payload 单位决定）。
+- `damage_building {buildingId?|x,y, amount?}` / `set_health {buildingId?|x,y, health}`：仅 `MINDUCTOR_ENABLE_DEBUG=1`，用于修复测试。
 - `schematic_place {base64, x, y, rotation?, instant?, timeoutTicks?}`：x,y 为 schematic 左上角（内部换算 Mindustry 中心坐标）；默认转 BuildPlan 队列并追踪目标；`instant=true` 需 `MINDUCTOR_ENABLE_DEBUG=1`，直接 `Schematics.place`。
 - `pause` / `resume` / `start_wave`：立即完成。
 
@@ -224,7 +230,7 @@ allowed(tool) = profile_allows(category)
 | `entity.list_units` | entity | read | `{team?,limit?,offset?}` |
 | `entity.get_unit` | entity | read | `{id}` |
 | `entity.list_buildings` | entity | read | `{team?,limit?,offset?}` |
-| `entity.get_building` | entity | read | `{id}` |
+| `entity.get_building` | entity | read | `{id}` → 含 rotation/dead/power/status/configurable/category 与工厂 `factory`（plan/plans/progress/queue） |
 | `content.list` | content | read | `{type?,query?,limit?,offset?}` |
 | `content.get` | content | read | `{type,name}` |
 | `content.tech_tree` | content | read | `{query?,limit?,offset?}` |
@@ -237,6 +243,9 @@ allowed(tool) = profile_allows(category)
 | `action.withdraw` | action | write | `{item, amount?, buildingId?\|x,y?}` |
 | `action.deposit` | action | write | `{amount?, buildingId?\|x,y?}` |
 | `action.respawn` | action | write | `{coreId?}` |
+| `action.repair` | action | write | `{buildingId?\|x,y, timeoutTicks?}` → 原生 heal 至满血/超时/取消 |
+| `action.research` | action | write | `{name}` → 校验前置/扣费/解锁，返回 researched/costWaived/deducted |
+| `action.set_factory_plan` | action | write | `{buildingId?\|x,y, plan?\|tier?\|unit?}` → UnitFactory/UnitAssembler 计划 |
 | `action.get` | action | read | `{opId\|op_id}` |
 | `action.cancel` | action | write | `{opId\|op_id}` |
 | `action.list` | action | read | 最近操作 |
@@ -256,8 +265,11 @@ allowed(tool) = profile_allows(category)
 | `schematic.place` | schematic | write | `{base64,x,y,rotation?,instant?,timeoutTicks?}` |
 | `debug.give` | debug | admin | `{item, amount?}`（需 MINDUCTOR_ENABLE_DEBUG=1） |
 | `debug.spawn_unit` | debug | admin | `{type?,team?,x?,y?,count?}`（需 MINDUCTOR_ENABLE_DEBUG=1） |
+| `debug.damage_building` | debug | admin | `{buildingId?\|x,y, amount?}`（需 MINDUCTOR_ENABLE_DEBUG=1） |
+| `debug.set_health` | debug | admin | `{buildingId?\|x,y, health}`（需 MINDUCTOR_ENABLE_DEBUG=1） |
 | `events.watch` | events | read | `since?,types?(string\|array),timeoutMs?,max?` |
 | `view.render_map` | view | read | `x?,y?,w?,h?,scale?,format?,grid?,highlightAssistant?` |
+| `view.get_frame` | view | read | `format?=png\|jpeg\|rgba,width?,height?`（桌面抓帧；headless 501 unsupported） |
 | `view.get_frame` | view | read | 501 unsupported（headless） |
 
 `view.render_map` 细节：先调用 `game.get_state` 获取地图尺寸与 assistant/core 中心；默认 `w=40,h=30`，中心对齐后 clamp 到地图范围与 400 上限；调用 mod `/v1/area` 获取 tiles/buildings/units，反序列化为 `AreaSnapshot` 后渲染：
@@ -266,6 +278,18 @@ allowed(tool) = profile_allows(category)
 - `svg`：`data.svg` 为自包含 SVG；
 - `ascii`：`data.ascii` 与 `text` 均为 ASCII 图；
 - 未知 format → 400；渲染校验失败 → 400。
+
+### 5.5 事件 hub（daemon）
+
+daemon 启动时创建一个上游任务 `run_upstream` 持续连接 mod `/v1/stream?since=...`，把事件写入内存 ring（容量 4096）。`/v1/events`、`/v1/stream`、`events.watch` 工具全部从 hub 读取：
+
+- **游标/回放**：`since<0` 从当前 `latestSeq` 之后开始；`since>=0` 从该 seq 之后开始；`since=0` 可回放 ring 内最旧到最新事件。`gap` 在 `oldestSeq > 0 && cursor < oldestSeq-1` 时为 true。
+- **多订阅 fan-out**：每个 `/v1/stream` 订阅者有独立任务、游标与有界 channel；客户端断开时任务结束。慢客户端只在自身 channel 上阻塞，不影响上游 mod 流或其它客户端；若落后 ring，会先收到 `stream.gap`（`reason: buffer_overflow`）并跳到 `oldestSeq-1`。
+- **session 感知**：hub 从 bridge discovery 的 `sessionId` 识别 mod 会话。会话变化时清空 ring、seq 归零并递增 `sessionGeneration`；已有订阅者下一次唤醒会收到 `stream.gap`（`reason: session_changed`、`previousSessionId`、新 `sessionId`），随后从新会话 seq 从头续传。事件、心跳、gap、批量响应均带 `sessionId`。
+- **重连/退避**：上游异常断开后按 500ms→5s 指数退避重连；同会话从 hub `latestSeq` 续传（mod ring 会补发遗漏或 gap），新会话从 0 开始。
+- **心跳/过滤**：每个订阅者独立按 `heartbeatMs` 产生 `heartbeat`；`types` 支持逗号分隔和 `.*` 后缀通配。
+- **可观测性**：`GET /v1/health` 的 `events` 字段返回 `sessionId/sessionGeneration/latestSeq/oldestSeq/buffered/upstreamConnected/upstreamError`。
+- `events.watch` 工具与 HTTP `/v1/events` 共用 `EventHub::batch`（长轮询 `timeoutMs`、类型过滤、max/more）。
 
 ## 6. 示意渲染
 
@@ -288,6 +312,12 @@ allowed(tool) = profile_allows(category)
 - PNG：`#101418` 不透明深色背景，`image::RgbaImage` 编码为 PNG（确定性）。
 - SVG：合法自包含 `<svg>`，`viewBox="0 0 width height"`，等价 tile/建筑/单位图元，建筑/单位带 `<title>` tooltip（type/id/team/坐标/血量等），XML 转义，无外部资源。
 - ASCII：w 列 h 行：水 `~`、矿 `*`、墙/静态块 `#`、core `C`、其他建筑 `B`、assistant `@`、其他友方 `u`、敌方 `e`（非 sharded 近似）、地面 `.`；行用 `\n` 连接；assistant 覆盖优先级最高。
+
+### 6.3 桌面真实帧（view.get_frame）
+
+- headless 路径：mod `frameJson()` 检查 `Vars.headless || Core.graphics == null` 直接返回 501 `unsupported`，daemon 将 501 映射为 `ToolError::unsupported`，不尝试 GL。
+- 桌面路径（代码已实现，编译验证；无 DISPLAY 环境未实测）：mod `GET /v1/frame` 在游戏线程调用 `ScreenUtils.getFrameBufferPixmap(0,0,fw,fh)` 捕获当前 framebuffer，按请求 `width/height` 用 `Pixmap.draw` 缩放（clamp 1..4096、总像素 ≤16M），`flipY()` 转为左上原点；`png` 用 `PixmapIO.writePngBytes`，`jpeg` 用 `BufferedImage`+`ImageIO`，`rgba` 返回原始像素数组；结果以 base64 + `mimeType/width/height/bytes/sourceWidth/sourceHeight` 返回。
+- daemon `view.get_frame` 调用 `ModClient::frame(format,width,height)`；PNG/JPEG 构造 `ToolResult.image`，raw RGBA 只返回 `data`。`frame_result_from_mod` 有单元测试覆盖 PNG image 构造、raw RGBA 与缺字段错误。需求分辨率为输出缩放而非裁剪。
 
 ## 7. 客户端与自动拉起
 
@@ -335,10 +365,10 @@ allowed(tool) = profile_allows(category)
 
 ## 11. 路线图
 
-- **桌面真实帧**：`view.get_frame` 接入桌面 mod 的帧捕获（headless 下保持 unsupported 明确报错）。
-- **流式升级**：状态增量订阅（区域/实体 delta）、daemon 侧事件 hub 与 replay、MCP Streamable HTTP。
-- **多游戏会话**：daemon 同时管理多个 bridge discovery，按 session 路由与 scoped token。
-- **更多动作**：`repair`、possession、工厂/重构/组装队列、payload、区域批量操作、按钮/规则修改。
+- **桌面真实帧**：桌面 mod `/v1/frame` 与 daemon `view.get_frame` 代码路径已完成编译验证，待有 DISPLAY/GL 的桌面机器实测；headless 保持 501。
+- **MCP Streamable HTTP**：计划把 MCP JSON-RPC handler 抽象为 transport（stdio + axum HTTP/SSE），提供 `minductor mcp --http [--port]` 或 daemon `/mcp`，保持 stdio 兼容；本批未实现。
+- **流式进阶**：状态/区域增量订阅（delta）、多游戏会话 hub 路由（当前 hub 单上游、session 变化重置）。
+- **更多动作**：`possess/release`（同队可操控单位附身）、工厂队列插入/取消、payload/物流细粒度操作、规则修改。
 - **蓝图进阶**：schematic 旋转/差异对比/成本校验/批量放置策略与结构搜索。
 - **mlog 进阶**：display/links 可视化、代码模板、跳转/指令级严格校验与调试器。
-- **工程化**：GitHub Actions CI、发布包/校验和、许可证确认与更多客户端集成指南。
+- **工程化**：CI 已覆盖 fmt/clippy/test/隔离 e2e（`.github/workflows/ci.yml`）；后续可加发布包/校验和、许可证确认。

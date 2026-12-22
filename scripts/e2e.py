@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 import fcntl
+import threading
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DAEMON_DISC = os.environ.get("MINDUCTOR_DAEMON_DISCOVERY", "")
@@ -129,6 +130,10 @@ def main():
         fail("logic profile missing logic tools")
     if "debug.give" in full or "debug.give" not in admin:
         fail("full/admin debug boundary incorrect")
+    if "debug.damage_building" in full or "debug.damage_building" not in admin:
+        fail("full/admin debug boundary incorrect for debug.damage_building")
+    if "action.repair" not in builder or "action.research" not in builder or "action.set_factory_plan" not in builder:
+        fail("builder profile missing new action tools")
     st, res = http("POST", "/v1/tools/call", {"name": "military.attack", "args": {"x": 100, "y": 73}, "profile": "builder"})
     if st != 403:
         fail(f"builder profile should reject military.attack, got {st} {res}")
@@ -349,6 +354,121 @@ def main():
         fail(f"schematic roundtrip tile mismatch: {tile}")
     ok("schematic.export/info/place roundtrip")
 
+    # 10d. debug health + action.repair (native heal path)
+    tile = ok_tool("world.get_tile", {"x": sorter_pos[0], "y": sorter_pos[1]})["data"]
+    repair_bid = tile["building"]["id"]
+    repair_max = float(tile["building"]["maxHealth"])
+    st, dmg = tool("debug.damage_building", {"buildingId": repair_bid, "amount": 8})
+    dmg_data = dmg.get("data", {}).get("data", {}) if isinstance(dmg, dict) else {}
+    if st != 200 or float(dmg_data.get("health", repair_max)) >= repair_max:
+        fail(f"debug.damage_building failed: {st} {dmg}")
+    st, set_hp = tool("debug.set_health", {"buildingId": repair_bid, "health": 10})
+    set_data = set_hp.get("data", {}).get("data", {}) if isinstance(set_hp, dict) else {}
+    if st != 200 or abs(float(set_data.get("health", -1)) - 10.0) > 0.01:
+        fail(f"debug.set_health failed: {st} {set_hp}")
+    st, rep = tool("action.repair", {"buildingId": repair_bid, "timeoutTicks": 600})
+    if st != 200:
+        fail(f"action.repair failed: {st} {rep}")
+    rep_res = poll_op(rep["data"], timeout=8.0)
+    if rep_res.get("status") != "done" or not rep_res.get("data", {}).get("repaired"):
+        fail(f"repair op did not finish: {rep_res}")
+    if float(rep_res["data"]["health"]) < repair_max - 0.01:
+        fail(f"repair did not restore full health: {rep_res}")
+    tile = ok_tool("world.get_tile", {"x": sorter_pos[0], "y": sorter_pos[1]})["data"]
+    if float(tile["building"]["health"]) < repair_max - 0.01:
+        fail(f"repaired building health mismatch: {tile['building']}")
+    # enriched building info
+    b = ok_tool("entity.get_building", {"id": repair_bid})["data"]
+    for key in ("rotation", "dead", "configurable", "potentialEfficiency", "category"):
+        if key not in b:
+            fail(f"entity.get_building missing enriched field {key}: {b}")
+    ok("debug.damage_building/set_health + action.repair + enriched building info")
+
+    # 10e. tech research
+    tech_all = ok_tool("content.tech_tree", {"query": "", "limit": 100})["data"]
+    candidate = next((n for n in tech_all.get("nodes", [])
+                      if not n.get("researched") and not n.get("alwaysUnlocked") and n.get("content")), None)
+    if not candidate:
+        candidate = next((n for n in tech_all.get("nodes", []) if not n.get("researched") and n.get("content")), None)
+    if not candidate:
+        fail(f"no un-researched tech node available: {len(tech_all.get('nodes', []))} nodes")
+    target = candidate["content"]
+    st, research = tool("action.research", {"name": target})
+    if st != 200:
+        fail(f"action.research failed: {st} {research}")
+    rd = research["data"]
+    if rd.get("status") != "done" or not rd.get("data", {}).get("researched"):
+        fail(f"research result unexpected: {rd}")
+    if not rd["data"].get("costWaived"):
+        fail(f"sandbox research should waive cost: {rd['data']}")
+    after = ok_tool("content.tech_tree", {"query": target, "limit": 10})["data"]
+    node = next((n for n in after.get("nodes", []) if n.get("content") == target), None)
+    if not node or not node.get("researched"):
+        fail(f"tech tree did not record research for {target}: {node}")
+    st, again = tool("action.research", {"name": target})
+    if st != 200 or not again.get("data", {}).get("data", {}).get("alreadyResearched"):
+        fail(f"repeat research should be idempotent: {st} {again}")
+    st, bad = tool("action.research", {"name": "no-such-content-xyz"}, expect_ok=False)
+    if st == 200:
+        fail(f"unknown research content accepted: {bad}")
+    ok(f"action.research + content.tech_tree researched state ({target})")
+
+    # 10f. factory plan + queue state
+    asst = ok_tool("game.get_state")["data"].get("assistant") or {}
+    ax, ay = float(asst.get("x", cx)), float(asst.get("y", cy))
+    scan_x, scan_y, scan_w, scan_h = cx - 16, cy - 8, 32, 20
+    scan = ok_tool("world.query_area", {"x": scan_x, "y": scan_y, "w": scan_w, "h": scan_h, "tiles": True, "buildings": True, "units": True})["data"]
+    blocked = set()
+    for t in scan.get("tiles", []):
+        fl = (t.get("floor") or "").lower()
+        if t.get("block") not in ("air", "", None) or t.get("solid") or "water" in fl or "lava" in fl:
+            blocked.add((t["x"], t["y"]))
+    for b in scan.get("buildings", []):
+        sz = int(b.get("size", 1))
+        for dx in range(sz):
+            for dy in range(sz):
+                blocked.add((b["x"] + dx, b["y"] + dy))
+    for u in scan.get("units", []):
+        ux, uy = int(float(u.get("x", -999)) // 1), int(float(u.get("y", -999)) // 1)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                blocked.add((ux + dx, uy + dy))
+    factory_origin = None
+    candidates = []
+    for oy in range(scan_y + 1, scan_y + scan_h - 3):
+        for ox in range(scan_x + 1, scan_x + scan_w - 3):
+            if abs(ox + 1 - ax) > 20 or abs(oy + 1 - ay) > 20:
+                continue
+            if all((ox + dx, oy + dy) not in blocked for dx in range(3) for dy in range(3)):
+                candidates.append((ox, oy))
+    for cand in candidates[:12]:
+        st, attempt = tool("action.build", {"block": "ground-factory", "x": cand[0], "y": cand[1], "rotation": 0, "timeoutTicks": 900}, expect_ok=False)
+        if st != 200:
+            continue
+        fres = poll_op(attempt["data"], timeout=12.0)
+        if fres.get("status") == "done":
+            factory_origin = cand
+            break
+    if not factory_origin:
+        fail(f"ground-factory build failed in all {len(candidates)} candidate positions")
+    ftile = ok_tool("world.get_tile", {"x": factory_origin[0], "y": factory_origin[1]})["data"]
+    fbid = ftile["building"]["id"]
+    fb = ok_tool("entity.get_building", {"id": fbid})["data"]
+    fac = fb.get("factory") or {}
+    if fac.get("type") != "unit_factory" or not fac.get("plans"):
+        fail(f"factory state missing on get_building: {fb}")
+    first_plan = fac["plans"][0]["unit"]
+    st, sp = tool("action.set_factory_plan", {"buildingId": fbid, "unit": first_plan})
+    if st != 200 or sp["data"]["status"] != "done":
+        fail(f"action.set_factory_plan failed: {st} {sp}")
+    fb2 = ok_tool("entity.get_building", {"id": fbid})["data"]
+    if fb2.get("factory", {}).get("unit") != first_plan:
+        fail(f"factory plan not applied: {fb2.get('factory')}")
+    st, badp = tool("action.set_factory_plan", {"buildingId": fbid, "plan": 999}, expect_ok=False)
+    if st == 200:
+        fail(f"invalid factory plan accepted: {badp}")
+    ok(f"entity.get_building factory state + action.set_factory_plan ({first_plan})")
+
     # 11. view.render_map png/svg/ascii
     st, res = tool("view.render_map", {"x": cx - 8, "y": cy - 6, "w": 24, "h": 16, "format": "png"})
     if st != 200:
@@ -368,19 +488,52 @@ def main():
     st, res = tool("view.render_map", {"format": "svg", "w": 16, "h": 10})
     if st != 200 or "<svg" not in res.get("data", {}).get("svg", ""):
         fail(f"render svg failed: {st} {res}")
-    ok("view.render_map png/svg/ascii")
+    st, frame = tool("view.get_frame", {"format": "png"}, expect_ok=False)
+    if st != 501 or "headless" not in json.dumps(frame).lower():
+        fail(f"headless view.get_frame should be 501 unsupported: {st} {frame}")
+    ok("view.render_map png/svg/ascii + headless view.get_frame 501")
 
-    # 12. events batch + stream
-    st, res = http("GET", "/v1/events?since=0&timeoutMs=0&max=200")
-    if st != 200 or not res.get("events"):
-        fail(f"events batch failed: {st} {res}")
+    # 12. events hub: batch, filters, multi-subscriber streams, heartbeat, tool
+    st, res = http("GET", "/v1/events?since=0&timeoutMs=0&max=500")
+    if st != 200 or not res.get("events") or not res.get("sessionId"):
+        fail(f"events hub batch failed: {st} {res}")
     types = {e["type"] for e in res["events"]}
     if "world.load" not in types:
         fail(f"events missing world.load: {types}")
-    st, raw = http("GET", "/v1/stream?since=0&maxSeconds=1&heartbeatMs=500", timeout=10)
-    if st != 200 or '"type"' not in raw:
-        fail(f"event stream failed: {st} {str(raw)[:200]}")
-    ok("events batch + NDJSON stream")
+    if any(e.get("sessionId") != res["sessionId"] for e in res["events"][:5]):
+        fail(f"hub events missing sessionId: {res['events'][:2]}")
+    st, filt = http("GET", "/v1/events?since=0&timeoutMs=0&max=100&types=op.*")
+    if st != 200 or not filt.get("events") or any(not e["type"].startswith("op.") for e in filt["events"]):
+        fail(f"events hub type filter failed: {st} {filt}")
+    stream_results = {}
+    def fetch_stream(key, path):
+        stream_results[key] = http("GET", path, timeout=10)
+    threads = [
+        threading.Thread(target=fetch_stream, args=("a", "/v1/stream?since=0&maxSeconds=1&heartbeatMs=500")),
+        threading.Thread(target=fetch_stream, args=("b", "/v1/stream?since=0&types=op.*&maxSeconds=1&heartbeatMs=500")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for key in ("a", "b"):
+        st, raw = stream_results.get(key, (0, ""))
+        if st != 200 or '"type"' not in raw or "sessionId" not in raw:
+            fail(f"event hub stream {key} failed: {st} {str(raw)[:200]}")
+    st, raw_b = stream_results["b"]
+    if '"block.built"' in raw_b:
+        fail("stream type filter did not constrain events")
+    st, hb = http("GET", "/v1/stream?since=-1&types=no.such.*&heartbeatMs=200&maxSeconds=1", timeout=10)
+    if st != 200 or '"heartbeat"' not in hb or "sessionId" not in hb:
+        fail(f"event hub heartbeat failed: {st} {str(hb)[:200]}")
+    st, watch = tool("events.watch", {"since": 0, "types": "op.*", "timeoutMs": 0, "max": 5})
+    if st != 200 or not watch.get("data", {}).get("sessionId") or watch["data"].get("count", 0) > 5:
+        fail(f"events.watch via hub failed: {st} {watch}")
+    st, health = http("GET", "/v1/health")
+    ev_state = health.get("events", {})
+    if not ev_state.get("upstreamConnected") or not ev_state.get("sessionId"):
+        fail(f"health event hub status missing: {ev_state}")
+    ok("events hub batch/filter + 2 concurrent streams + heartbeat + events.watch")
 
     # 13. CLI smoke
     bin_cli = os.path.join(REPO, "target/debug/minductor")
