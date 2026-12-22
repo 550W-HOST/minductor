@@ -47,6 +47,15 @@ pub struct McpOptions {
     /// Optional bearer token for HTTP transport (defaults to MINDUCTOR_MCP_TOKEN)
     #[arg(long)]
     pub token: Option<String>,
+    /// Optional bridge session id (or discovery file stem) for multi-bridge routing
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Start/require a read-only daemon (sets MINDUCTOR_DAEMON_READ_ONLY=1 when spawning)
+    #[arg(long)]
+    pub read_only: bool,
+    /// Daemon rate limit <requests>/<seconds> (sets MINDUCTOR_DAEMON_RATE_LIMIT when spawning)
+    #[arg(long)]
+    pub rate_limit: Option<String>,
 }
 
 fn split_list(s: &Option<String>) -> Vec<String> {
@@ -77,7 +86,7 @@ const HOT_TOOLS: &[&str] = &[
 
 const GUIDE: &str = r#"# Minductor usage guide
 
-Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (59 in the current build).
+Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (60 in the current build).
 
 ## How to call tools
 
@@ -104,7 +113,7 @@ The canonical tool name is `<category>.<action>` (for example `world.query_area`
 - Schematics: `schematic.export` turns an area into base64 `.msch`; `schematic.info` decodes it; `schematic.place` places it (top-left x,y; default queues BuildPlans for the assistant, `instant: true` requires the server to be started with `MINDUCTOR_ENABLE_DEBUG=1`).
 - Economy: `action.withdraw` / `action.deposit` transfer items between a building (default team core) and the assistant; `action.configure` sets sorter/switch configs.
 - Schematics: `schematic.rotate` rotates a base64 schematic by 0..3 quarter turns (returns new base64 + info/tiles); `schematic.diff` compares two schematics tile-by-tile (added/missing/changed block/rotation/config + dimension changes).
-- Repair/research/factories: `action.repair` heals a damaged friendly building via the assistant's native healing; `action.research` checks tech prerequisites/costs (waived in sandbox/infinite resources) and unlocks content; `action.set_factory_plan` selects a UnitFactory/UnitAssembler plan; `entity.get_building` includes enriched power/status/factory queue fields.
+- Repair/research/factories: `action.repair` heals a damaged friendly building via the assistant's native healing; `action.research` checks tech prerequisites/costs (waived in sandbox/infinite resources) and unlocks content; `action.set_factory_plan` selects a UnitFactory/UnitAssembler plan; `entity.get_building` includes enriched power/status/factory queue fields; `entity.get_config_schema` returns accepted config types/options/currentConfig for configurable buildings or blocks.
 - Military: `military.attack` targets a unit/building/position; `military.follow` follows a unit; `military.command_units` commands team units (move/stop/repair/rebuild/mine/assist); `military.set_stance` sets stance.
 - Debug tools (`debug.give`, `debug.spawn_unit`, `debug.damage_building`, `debug.set_health`, instant schematic placement) are disabled by default and require the headless server to have `MINDUCTOR_ENABLE_DEBUG=1`; otherwise they return 403 `debug_disabled`.
 - `game.set_rules` (admin/debug profile + `MINDUCTOR_ENABLE_DEBUG=1`) updates whitelisted rules (infiniteResources, waveTimer, waves, waveSending, airUseSpawns, wavesSpawnAtCores, attackMode, randomWaveAI, unitCapVariable, hideSpawns, disableUnitCap, possessionAllowed, unitCap, winWave, waveSpacing, initialWaveSpacing, buildCostMultiplier, unitBuildSpeedMultiplier, unitMineSpeedMultiplier) with type/range validation and returns the updated rules snapshot.
@@ -119,6 +128,8 @@ MCP launch arguments pick a profile (`--profile core|builder|commander|logic|vis
 The server exposes the same tool/resource/profile surface over newline-delimited JSON-RPC on stdio (default) or Streamable HTTP with `minductor mcp --http --bind 127.0.0.1 --port 8765 [--token TOKEN]`. HTTP uses `POST /mcp` (JSON or SSE via Accept/`?stream=1`), `GET /mcp` (SSE keepalive + server-initiated notifications, optional `?maxSeconds=N`), `DELETE /mcp` (terminate session), `Mcp-Session-Id` session headers, optional Bearer auth (`--token`/`MINDUCTOR_MCP_TOKEN`), and `GET /health`.
 
 Over HTTP, `initialize` advertises `resources.subscribe=true`; `resources/subscribe` / `resources/unsubscribe` support `minductor://events` (consumes daemon `/v1/stream`, emits `notifications/resources/updated` + `notifications/message` per event) and `minductor://state` (1s poll + change detection). Slow clients get a `lagged` updated notice instead of blocking; unsubscribing aborts the task and session DELETE closes the SSE stream. stdio mode does not support server-initiated subscriptions (`resources/subscribe` returns -32601).
+
+Security/multi-bridge launch options: `--read-only` and `--rate-limit <requests>/<seconds>` set/verify the daemon's read-only and rate-limit settings; `--session <sessionId|discovery-stem>` routes all tool calls and event subscriptions to that bridge session. The daemon supports `MINDUCTOR_DAEMON_READ_ONLY`, `MINDUCTOR_DAEMON_RATE_LIMIT`, `MINDUCTOR_DAEMON_TOKENS[_FILE]` (scoped tokens with profile/include/exclude/readOnly), `MINDUCTOR_BRIDGES` / `MINDUCTOR_BRIDGES_DIR` (multi-bridge) and `GET /v1/sessions`; read-only rejects write/admin tools with 403 `read_only`, and rate limits return 429 + `Retry-After`.
 
 ## TUI (for humans)
 
@@ -138,6 +149,12 @@ struct Server {
 
 impl Server {
     async fn new(opts: McpOptions) -> anyhow::Result<Self> {
+        if opts.read_only {
+            std::env::set_var("MINDUCTOR_DAEMON_READ_ONLY", "1");
+        }
+        if let Some(spec) = &opts.rate_limit {
+            std::env::set_var("MINDUCTOR_DAEMON_RATE_LIMIT", spec);
+        }
         let mode = opts.mode.trim().to_ascii_lowercase();
         if !matches!(mode.as_str(), "search" | "hybrid" | "direct") {
             anyhow::bail!(
@@ -150,6 +167,26 @@ impl Server {
         let daemon = ensure_daemon()
             .await
             .map_err(|e| anyhow::anyhow!("daemon: {e}"))?;
+        if opts.read_only || opts.rate_limit.is_some() {
+            let health = daemon
+                .health()
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to verify daemon security options: {e}"))?;
+            if opts.read_only
+                && !health
+                    .pointer("/daemon/readOnly")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            {
+                anyhow::bail!("requested --read-only but the running daemon is not read-only; restart it with MINDUCTOR_DAEMON_READ_ONLY=1 or stop it first");
+            }
+            if let Some(spec) = &opts.rate_limit {
+                let limit = health.pointer("/daemon/rateLimit");
+                if limit.is_none() || limit == Some(&Value::Null) {
+                    anyhow::bail!("requested --rate-limit '{spec}' but the running daemon has no rate limit configured; restart it with MINDUCTOR_DAEMON_RATE_LIMIT={spec} or stop it first");
+                }
+            }
+        }
         let value = daemon
             .tools(Some(&opts.profile), &include, &exclude)
             .await
@@ -292,6 +329,7 @@ impl Server {
                     profile: Some(self.opts.profile.clone()),
                     include: Some(self.include.clone()),
                     exclude: Some(self.exclude.clone()),
+                    session: self.opts.session.clone(),
                 };
                 match self.daemon.tool_call(&req).await {
                     Ok(result) => Ok(format_result(&result)),
@@ -366,6 +404,7 @@ impl Server {
             profile: Some(self.opts.profile.clone()),
             include: Some(self.include.clone()),
             exclude: Some(self.exclude.clone()),
+            session: self.opts.session.clone(),
         };
         self.daemon
             .tool_call(&req)
@@ -469,6 +508,7 @@ impl Server {
             profile: Some(self.opts.profile.clone()),
             include: Some(self.include.clone()),
             exclude: Some(self.exclude.clone()),
+            session: self.opts.session.clone(),
         };
         match self.daemon.tool_call(&req).await {
             Ok(result) => Ok(format_result(&result)),
@@ -961,7 +1001,11 @@ async fn events_subscription_loop(server: Arc<Server>, session: Arc<HttpSession>
         if session.is_closed() || !session.is_subscribed(&uri) {
             return;
         }
-        if let Ok(resp) = server.daemon.open_stream(since, "", 10000, 0).await {
+        if let Ok(resp) = server
+            .daemon
+            .open_stream_session(server.opts.session.as_deref(), since, "", 10000, 0)
+            .await
+        {
             backoff_ms = 500;
             let mut stream = resp.bytes_stream();
             let mut buf: Vec<u8> = Vec::new();
@@ -1542,6 +1586,9 @@ mod tests {
             bind: "127.0.0.1".into(),
             port: 8765,
             token: Some("secret".into()),
+            session: None,
+            read_only: false,
+            rate_limit: None,
         };
         let daemon = DaemonClient::new(minductor_protocol::DaemonDiscovery {
             protocol_version: 1,

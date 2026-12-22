@@ -163,6 +163,9 @@ pub struct ToolCallRequest {
     pub include: Option<Vec<String>>,
     #[serde(default)]
     pub exclude: Option<Vec<String>>,
+    /// Optional bridge session id (or discovery file stem) for multi-bridge routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

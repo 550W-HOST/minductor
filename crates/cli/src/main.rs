@@ -33,6 +33,20 @@ enum Command {
         bind: Option<String>,
         #[arg(long)]
         discovery: Option<PathBuf>,
+        /// Run read-only (write/admin tools return 403 read_only)
+        #[arg(long)]
+        read_only: bool,
+        /// Rate limit tool calls: <requests>/<seconds>
+        #[arg(long)]
+        rate_limit: Option<String>,
+        /// Comma-separated bridge discovery paths (multi-session routing)
+        #[arg(long)]
+        bridges: Option<String>,
+    },
+    /// List connected bridge sessions
+    Sessions {
+        #[arg(long)]
+        json: bool,
     },
     /// Show daemon and mod status
     Status {
@@ -50,6 +64,9 @@ enum Command {
     State {
         #[arg(long)]
         json: bool,
+        /// Optional bridge session id/discovery stem
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Render a schematic map view
     View {
@@ -74,7 +91,14 @@ enum Command {
         opts: minductor_mcp::McpOptions,
     },
     /// Ensure daemon is running and report mod availability
-    Up,
+    Up {
+        /// Start daemon in read-only mode when spawning
+        #[arg(long)]
+        read_only: bool,
+        /// Daemon rate limit <requests>/<seconds> when spawning
+        #[arg(long)]
+        rate_limit: Option<String>,
+    },
     /// Stop the daemon using its discovery pid
     Down,
 }
@@ -108,6 +132,9 @@ enum ApiCommand {
         json: bool,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Optional bridge session id/discovery stem
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Stream events from the daemon
     Watch {
@@ -121,6 +148,9 @@ enum ApiCommand {
         max_seconds: i64,
         #[arg(long, default_value_t = 10000)]
         heartbeat_ms: i64,
+        /// Optional bridge session id/discovery stem
+        #[arg(long)]
+        session: Option<String>,
     },
 }
 
@@ -144,6 +174,9 @@ enum ViewCommand {
         grid: bool,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Optional bridge session id/discovery stem
+        #[arg(long)]
+        session: Option<String>,
     },
 }
 
@@ -162,6 +195,9 @@ async fn run(cli: Cli) -> Result<()> {
             port,
             bind,
             discovery,
+            read_only,
+            rate_limit,
+            bridges,
         } => {
             let mut opts = minductor_daemon::DaemonOptions::default();
             if let Some(p) = port {
@@ -173,7 +209,56 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(d) = discovery {
                 opts.discovery_path = d;
             }
+            if read_only {
+                opts.read_only = true;
+            }
+            if let Some(rl) = rate_limit {
+                opts.rate_limit = Some(rl);
+            }
+            if let Some(list) = bridges {
+                opts.bridges = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+            }
             minductor_daemon::run_daemon(opts).await?;
+            Ok(())
+        }
+        Command::Sessions { json } => {
+            let daemon = ensure_daemon().await?;
+            let value = daemon.sessions().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                let count = value.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                let default_id = value
+                    .get("defaultSession")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                println!("sessions: {count} (default={default_id})");
+                if let Some(sessions) = value.get("sessions").and_then(|v| v.as_array()) {
+                    for s in sessions {
+                        let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                        let sid = s.get("sessionId").and_then(|v| v.as_str()).unwrap_or("-");
+                        let connected = s
+                            .get("connected")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let map = s.get("map").and_then(|v| v.as_str()).unwrap_or("-");
+                        let mode = s.get("mode").and_then(|v| v.as_str()).unwrap_or("-");
+                        let pid = s.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let primary = if s.get("primary").and_then(|v| v.as_bool()).unwrap_or(false)
+                        {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        println!("{primary} {id} sessionId={sid} connected={connected} map={map} mode={mode} pid={pid}");
+                    }
+                }
+            }
             Ok(())
         }
         Command::Status { json } => {
@@ -224,7 +309,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Doctor => run_doctor().await,
         Command::Api { command } => run_api(command).await,
-        Command::State { json } => {
+        Command::State { json, session } => {
             let daemon = ensure_daemon().await?;
             let result = daemon
                 .tool_call(&ToolCallRequest {
@@ -233,6 +318,7 @@ async fn run(cli: Cli) -> Result<()> {
                     profile: None,
                     include: None,
                     exclude: None,
+                    session,
                 })
                 .await?;
             if json {
@@ -259,7 +345,16 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Mcp { opts } => minductor_mcp::run(opts).await,
-        Command::Up => {
+        Command::Up {
+            read_only,
+            rate_limit,
+        } => {
+            if read_only {
+                std::env::set_var("MINDUCTOR_DAEMON_READ_ONLY", "1");
+            }
+            if let Some(rl) = rate_limit {
+                std::env::set_var("MINDUCTOR_DAEMON_RATE_LIMIT", rl);
+            }
             let daemon = ensure_daemon().await?;
             let health = daemon.health().await?;
             let pid = health
@@ -398,6 +493,7 @@ async fn run_api(command: ApiCommand) -> Result<()> {
             args_file,
             json,
             out,
+            session,
         } => {
             let args_value = if let Some(path) = args_file {
                 let text = std::fs::read_to_string(&path)
@@ -415,6 +511,7 @@ async fn run_api(command: ApiCommand) -> Result<()> {
                     profile: None,
                     include: None,
                     exclude: None,
+                    session,
                 })
                 .await?;
             if let Some(out_path) = out {
@@ -457,9 +554,11 @@ async fn run_api(command: ApiCommand) -> Result<()> {
             json,
             max_seconds,
             heartbeat_ms,
+            session,
         } => {
             let resp = daemon
-                .open_stream(
+                .open_stream_session(
+                    session.as_deref(),
                     since,
                     types.as_deref().unwrap_or(""),
                     heartbeat_ms,
@@ -507,6 +606,7 @@ async fn run_view(command: ViewCommand) -> Result<()> {
             format,
             grid,
             out,
+            session,
         } => {
             let daemon = ensure_daemon().await?;
             let mut args = json!({
@@ -536,6 +636,7 @@ async fn run_view(command: ViewCommand) -> Result<()> {
                     profile: None,
                     include: None,
                     exclude: None,
+                    session,
                 })
                 .await?;
             let fmt = format.to_ascii_lowercase();

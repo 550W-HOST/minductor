@@ -3,7 +3,7 @@
 mod events;
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,24 +12,84 @@ use base64::Engine;
 use minductor_client::{ClientError, DaemonClient, ModClient};
 use minductor_protocol::{
     default_bridge_discovery, default_daemon_discovery, ApiErrorBody, ApiErrorInfo,
-    DaemonDiscovery, ToolCallRequest, ToolImage, ToolResult, ToolSearchHit, ToolSpec,
-    MINDUCTOR_VERSION, PROTOCOL_VERSION,
+    BridgeDiscovery, DaemonDiscovery, ToolCallRequest, ToolImage, ToolResult, ToolSearchHit,
+    ToolSpec, MINDUCTOR_VERSION, PROTOCOL_VERSION,
 };
 use minductor_render::{
     render_ascii, render_png, render_svg, AreaSnapshot, RenderError, RenderFormat, RenderOptions,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
     pub bind: String,
     pub port: u16,
     pub discovery_path: PathBuf,
+    pub read_only: bool,
+    pub rate_limit: Option<String>,
+    pub bridges: Vec<PathBuf>,
+    pub scoped_tokens: Option<String>,
+}
+
+fn env_bool(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn discover_bridge_paths() -> Vec<PathBuf> {
+    if let Ok(list) = std::env::var("MINDUCTOR_BRIDGES") {
+        let paths: Vec<PathBuf> = list
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if !paths.is_empty() {
+            return paths;
+        }
+    }
+    if let Ok(dir) = std::env::var("MINDUCTOR_BRIDGES_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            paths.sort();
+            if !paths.is_empty() {
+                return paths;
+            }
+        }
+    }
+    vec![default_bridge_discovery()]
+}
+
+fn scoped_tokens_from_env() -> Option<String> {
+    if let Ok(raw) = std::env::var("MINDUCTOR_DAEMON_TOKENS") {
+        if !raw.trim().is_empty() {
+            return Some(raw);
+        }
+    }
+    if let Ok(path) = std::env::var("MINDUCTOR_DAEMON_TOKENS_FILE") {
+        if !path.trim().is_empty() {
+            return std::fs::read_to_string(path.trim()).ok();
+        }
+    }
+    None
 }
 
 impl Default for DaemonOptions {
@@ -42,16 +102,294 @@ impl Default for DaemonOptions {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(47610),
             discovery_path: default_daemon_discovery(),
+            read_only: env_bool("MINDUCTOR_DAEMON_READ_ONLY"),
+            rate_limit: std::env::var("MINDUCTOR_DAEMON_RATE_LIMIT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            bridges: discover_bridge_paths(),
+            scoped_tokens: scoped_tokens_from_env(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateLimitConfig {
+    pub requests: u32,
+    pub window_secs: f64,
+}
+
+impl RateLimitConfig {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let (requests_raw, seconds_raw) = spec
+            .trim()
+            .split_once('/')
+            .ok_or_else(|| "expected <requests>/<seconds>".to_string())?;
+        let requests: u32 = requests_raw
+            .trim()
+            .parse()
+            .map_err(|_| "invalid requests count".to_string())?;
+        let window_secs: f64 = seconds_raw
+            .trim()
+            .parse()
+            .map_err(|_| "invalid window seconds".to_string())?;
+        if requests == 0 {
+            return Err("requests must be > 0".to_string());
+        }
+        if !window_secs.is_finite() || window_secs <= 0.0 {
+            return Err("seconds must be a positive finite number".to_string());
+        }
+        Ok(Self {
+            requests,
+            window_secs,
+        })
+    }
+}
+
+pub struct RateLimiter {
+    config: Option<RateLimitConfig>,
+    hits: Mutex<VecDeque<Instant>>,
+}
+
+impl RateLimiter {
+    pub fn new(spec: Option<&str>) -> Result<Self, String> {
+        let config = match spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => Some(RateLimitConfig::parse(spec)?),
+            None => None,
+        };
+        Ok(Self {
+            config,
+            hits: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    pub fn describe(&self) -> Option<Value> {
+        self.config.as_ref().map(|c| {
+            json!({
+                "requests": c.requests,
+                "seconds": c.window_secs,
+                "windowSeconds": c.window_secs
+            })
+        })
+    }
+
+    pub fn check(&self) -> Result<(), Duration> {
+        self.check_at(Instant::now())
+    }
+
+    fn check_at(&self, now: Instant) -> Result<(), Duration> {
+        let Some(config) = &self.config else {
+            return Ok(());
+        };
+        let window = Duration::from_secs_f64(config.window_secs);
+        let mut hits = self.hits.lock().unwrap();
+        while let Some(oldest) = hits.front().copied() {
+            if now.duration_since(oldest) >= window {
+                hits.pop_front();
+            } else {
+                break;
+            }
+        }
+        if hits.len() >= config.requests as usize {
+            let oldest = hits.front().copied().unwrap_or(now);
+            let elapsed = now.duration_since(oldest);
+            let retry = window.saturating_sub(elapsed);
+            return Err(retry.max(Duration::from_millis(1)));
+        }
+        hits.push_back(now);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TokenScope {
+    profile: Option<String>,
+    include: Vec<String>,
+    exclude: Vec<String>,
+    read_only: bool,
+}
+
+impl TokenScope {
+    fn full() -> Self {
+        Self {
+            profile: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            read_only: false,
+        }
+    }
+    fn filter(&self) -> Filter {
+        Filter {
+            profile: self.profile.clone(),
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopedTokenConfig {
+    token: String,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    read_only: bool,
+}
+
+fn parse_scoped_tokens(raw: Option<&str>) -> anyhow::Result<Vec<(String, TokenScope)>> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let configs: Vec<ScopedTokenConfig> = serde_json::from_str(raw)
+        .map_err(|e| anyhow::anyhow!("invalid scoped token config JSON: {e}"))?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for cfg in configs {
+        let token = cfg.token.trim().to_string();
+        if token.is_empty() {
+            anyhow::bail!("scoped token entry has empty token");
+        }
+        if !seen.insert(token.clone()) {
+            anyhow::bail!("duplicate scoped token entry");
+        }
+        if let Some(profile) = cfg
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            if profile_categories(profile).is_none() {
+                anyhow::bail!("scoped token has unknown profile '{profile}'");
+            }
+        }
+        let profile = cfg
+            .profile
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        out.push((
+            token,
+            TokenScope {
+                profile,
+                include: split_list(&cfg.include),
+                exclude: split_list(&cfg.exclude),
+                read_only: cfg.read_only,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct BridgeEntry {
+    id: String,
+    path: PathBuf,
+    primary: bool,
+    hub: Arc<events::EventHub>,
+}
+
+struct BridgeRegistry {
+    entries: Vec<Arc<BridgeEntry>>,
+}
+
+fn read_bridge_discovery(path: &Path) -> Result<BridgeDiscovery, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+impl BridgeRegistry {
+    fn new(paths: Vec<PathBuf>) -> Arc<Self> {
+        let paths = if paths.is_empty() {
+            vec![default_bridge_discovery()]
+        } else {
+            paths
+        };
+        let mut entries = Vec::new();
+        for (index, path) in paths.into_iter().enumerate() {
+            let id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("bridge")
+                .to_string();
+            let hub = events::EventHub::new();
+            let upstream_hub = hub.clone();
+            let upstream_path = path.clone();
+            tokio::spawn(async move {
+                events::run_upstream_for_path(upstream_hub, upstream_path).await;
+            });
+            entries.push(Arc::new(BridgeEntry {
+                id,
+                path,
+                primary: index == 0,
+                hub,
+            }));
+        }
+        Arc::new(Self { entries })
+    }
+
+    fn default_entry(&self) -> Arc<BridgeEntry> {
+        self.entries
+            .first()
+            .cloned()
+            .expect("bridge registry always has a primary entry")
+    }
+
+    fn resolve(&self, session: Option<&str>) -> Result<Arc<BridgeEntry>, ToolError> {
+        let requested = session.map(str::trim).filter(|s| !s.is_empty());
+        let Some(requested) = requested else {
+            return Ok(self.default_entry());
+        };
+        if requested == "default" {
+            return Ok(self.default_entry());
+        }
+        for entry in &self.entries {
+            if entry.id == requested {
+                return Ok(entry.clone());
+            }
+            if let Ok(disc) = read_bridge_discovery(&entry.path) {
+                if disc.session_id == requested {
+                    return Ok(entry.clone());
+                }
+            }
+        }
+        Err(ToolError::new(
+            404,
+            "session_not_found",
+            "input",
+            format!("Unknown bridge session: {requested}"),
+        ))
+    }
+}
+
+tokio::task_local! {
+    static CURRENT_MOD: ModClient;
 }
 
 #[derive(Clone)]
 struct AppState {
     token: String,
+    scoped_tokens: Vec<(String, TokenScope)>,
+    read_only: bool,
+    rate_limiter: Arc<RateLimiter>,
     started: Instant,
     version: &'static str,
-    hub: Arc<events::EventHub>,
+    bridges: Arc<BridgeRegistry>,
+}
+
+impl AppState {
+    fn authenticate(&self, token: &str) -> Option<TokenScope> {
+        if token == self.token {
+            return Some(TokenScope::full());
+        }
+        self.scoped_tokens
+            .iter()
+            .find(|(candidate, _)| candidate == token)
+            .map(|(_, scope)| scope.clone())
+    }
 }
 
 #[derive(Debug)]
@@ -326,6 +664,21 @@ fn build_registry() -> Vec<ToolSpec> {
             "read",
             schema_object(json!({"id": prop("integer", "Building id")}), vec!["id"]),
             vec![json!({"id": 210})],
+        ),
+        spec(
+            "entity.get_config_schema", "entity", "Get building config schema/options",
+            "Returns accepted config types and available options for a configurable building (by buildingId/x,y) or block name, plus currentConfig; used to configure sorters/switches/etc safely.",
+            "read",
+            schema_object(
+                json!({
+                    "buildingId": prop("integer", "Building id"),
+                    "x": prop("integer", "Tile x"),
+                    "y": prop("integer", "Tile y"),
+                    "block": prop("string", "Block name to inspect schema without a building")
+                }),
+                vec![],
+            ),
+            vec![json!({"buildingId": 42}), json!({"block": "sorter"})],
         ),
         spec(
             "content.list", "content", "Search content catalog",
@@ -1149,6 +1502,7 @@ struct EventsQuery {
     #[serde(alias = "timeout_ms")]
     timeout_ms: Option<i64>,
     max: Option<i64>,
+    session: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1158,20 +1512,23 @@ struct StreamQuery {
     types: Option<String>,
     heartbeat_ms: Option<i64>,
     max_seconds: Option<i64>,
+    session: Option<String>,
 }
 
 async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let expected = format!("Bearer {}", state.token);
-    if auth.trim() == expected {
+        .unwrap_or("")
+        .trim();
+    let token = auth.strip_prefix("Bearer ").unwrap_or("");
+    if let Some(scope) = state.authenticate(token) {
+        request.extensions_mut().insert(scope);
         next.run(request).await
     } else {
         error_response(
@@ -1186,25 +1543,25 @@ async fn auth_middleware(
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
     let uptime = state.started.elapsed().as_secs();
-    let mod_info = match ModClient::from_env() {
+    let primary = state.bridges.default_entry();
+    let discovery_label = primary.path.to_string_lossy().to_string();
+    let mod_info = match ModClient::from_discovery(&primary.path) {
         Ok(client) => match client.health().await {
-            Ok(health) => {
-                json!({
-                    "connected": true,
-                    "health": health,
-                    "discovery": default_bridge_discovery().to_string_lossy()
-                })
-            }
+            Ok(health) => json!({
+                "connected": true,
+                "health": health,
+                "discovery": discovery_label
+            }),
             Err(e) => json!({
                 "connected": false,
                 "error": e.to_string(),
-                "discovery": default_bridge_discovery().to_string_lossy()
+                "discovery": discovery_label
             }),
         },
         Err(e) => json!({
             "connected": false,
             "error": e.to_string(),
-            "discovery": default_bridge_discovery().to_string_lossy()
+            "discovery": discovery_label
         }),
     };
     json_ok(json!({
@@ -1212,25 +1569,40 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
         "daemon": {
             "pid": std::process::id(),
             "version": state.version,
-            "uptimeSeconds": uptime
+            "uptimeSeconds": uptime,
+            "readOnly": state.read_only,
+            "rateLimit": state.rate_limiter.describe()
         },
         "mod": mod_info,
-        "events": state.hub.snapshot_status()
+        "events": primary.hub.snapshot_status(),
+        "sessions": state.bridges.entries.len()
     }))
 }
 
 async fn handle_tools(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<TokenScope>,
     Query(q): Query<ToolsQuery>,
 ) -> Response {
     let filter = filter_from_query(q.profile, q.include, q.exclude);
+    let scope_filter = scope.filter();
     let tools = build_registry();
-    match filter_tools(&tools, &filter) {
+    match filter_tools(&tools, &scope_filter).and_then(|scoped| {
+        let mut out = Vec::new();
+        for tool in scoped {
+            if filter.allows(tool)? {
+                out.push(tool);
+            }
+        }
+        Ok(out)
+    }) {
         Ok(list) => {
             let mut out = json!({
                 "ok": true,
                 "count": list.len(),
-                "tools": list
+                "tools": list,
+                "readOnly": state.read_only || scope.read_only,
+                "rateLimit": state.rate_limiter.describe()
             });
             if let Some(p) = &filter.profile {
                 out["profile"] = json!(p);
@@ -1243,11 +1615,21 @@ async fn handle_tools(
 
 async fn handle_search(
     State(_state): State<Arc<AppState>>,
+    Extension(scope): Extension<TokenScope>,
     Query(q): Query<SearchQuery>,
 ) -> Response {
     let filter = filter_from_query(q.profile, q.include, q.exclude);
+    let scope_filter = scope.filter();
     let tools = build_registry();
-    let allowed = match filter_tools(&tools, &filter) {
+    let allowed = match filter_tools(&tools, &scope_filter).and_then(|scoped| {
+        let mut out = Vec::new();
+        for tool in scoped {
+            if filter.allows(tool)? {
+                out.push(tool);
+            }
+        }
+        Ok(out)
+    }) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
@@ -1328,12 +1710,23 @@ async fn handle_search(
 
 async fn handle_describe(
     State(_state): State<Arc<AppState>>,
+    Extension(scope): Extension<TokenScope>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
     let tools = build_registry();
     let wanted = canonical_tool_name(&tools, &name);
     match tools.iter().find(|t| t.name == wanted) {
-        Some(tool) => json_ok(json!({"ok": true, "tool": tool})),
+        Some(tool) => match scope.filter().allows(tool) {
+            Ok(true) => json_ok(json!({"ok": true, "tool": tool})),
+            Ok(false) => error_response(
+                403,
+                "tool_not_allowed",
+                "rule",
+                &format!("Tool '{}' is not allowed by this token scope", tool.name),
+                false,
+            ),
+            Err(e) => e.into_response(),
+        },
         None => error_response(
             404,
             "tool_not_found",
@@ -1359,7 +1752,32 @@ fn canonical_tool_name(tools: &[ToolSpec], name: &str) -> String {
     name.to_string()
 }
 
-async fn handle_call(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+fn rate_limited_response(retry_after: Duration) -> Response {
+    let seconds = retry_after.as_secs_f64().ceil().max(1.0) as u64;
+    let body = ApiErrorBody {
+        ok: false,
+        error: ApiErrorInfo {
+            code: "rate_limited".to_string(),
+            category: "rule".to_string(),
+            message: format!("Rate limit exceeded; retry after {seconds}s"),
+            retryable: true,
+        },
+    };
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::RETRY_AFTER, seconds.to_string())
+        .body(Body::from(
+            serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string()),
+        ))
+        .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response())
+}
+
+async fn handle_call(
+    State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<TokenScope>,
+    body: axum::body::Bytes,
+) -> Response {
     let request: ToolCallRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -1386,6 +1804,31 @@ async fn handle_call(State(state): State<Arc<AppState>>, body: axum::body::Bytes
             )
         }
     };
+    if (state.read_only || scope.read_only) && spec.risk != "read" {
+        return error_response(
+            403,
+            "read_only",
+            "rule",
+            &format!(
+                "Tool '{}' has risk '{}' and is disabled in read-only mode",
+                spec.name, spec.risk
+            ),
+            false,
+        );
+    }
+    match scope.filter().allows(spec) {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                403,
+                "tool_not_allowed",
+                "rule",
+                &format!("Tool '{}' is not allowed by this token scope", spec.name),
+                false,
+            )
+        }
+        Err(e) => return e.into_response(),
+    }
     let filter = Filter {
         profile: request.profile.clone().filter(|p| !p.trim().is_empty()),
         include: split_list(request.include.as_deref().unwrap_or(&[])),
@@ -1421,22 +1864,40 @@ async fn handle_call(State(state): State<Arc<AppState>>, body: axum::body::Bytes
             false,
         );
     }
-    match dispatch(&spec.name, &args, &state.hub).await {
+    if let Err(retry) = state.rate_limiter.check() {
+        return rate_limited_response(retry);
+    }
+    let entry = match state.bridges.resolve(request.session.as_deref()) {
+        Ok(entry) => entry,
+        Err(e) => return e.into_response(),
+    };
+    let client = match ModClient::from_discovery(&entry.path) {
+        Ok(client) => client,
+        Err(e) => return ToolError::from(e).into_response(),
+    };
+    match CURRENT_MOD
+        .scope(client, dispatch(&spec.name, &args, &entry.hub))
+        .await
+    {
         Ok(result) => {
             json_ok(serde_json::to_value(result).unwrap_or_else(|_| json!({"ok": false})))
         }
         Err(e) => e.into_response(),
     }
 }
-
 async fn handle_events(
     State(state): State<Arc<AppState>>,
+    Extension(_scope): Extension<TokenScope>,
     Query(q): Query<EventsQuery>,
 ) -> Response {
+    let entry = match state.bridges.resolve(q.session.as_deref()) {
+        Ok(entry) => entry,
+        Err(e) => return e.into_response(),
+    };
     let since = q.since.unwrap_or(-1);
     let timeout_ms = q.timeout_ms.unwrap_or(0);
     let max = q.max.unwrap_or(100);
-    let value = state
+    let value = entry
         .hub
         .batch(since, q.types.as_deref().unwrap_or(""), timeout_ms, max)
         .await;
@@ -1445,9 +1906,14 @@ async fn handle_events(
 
 async fn handle_stream(
     State(state): State<Arc<AppState>>,
+    Extension(_scope): Extension<TokenScope>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    let rx = state.hub.spawn_stream(
+    let entry = match state.bridges.resolve(q.session.as_deref()) {
+        Ok(entry) => entry,
+        Err(e) => return e.into_response(),
+    };
+    let rx = entry.hub.spawn_stream(
         q.since.unwrap_or(-1),
         q.types.as_deref().unwrap_or(""),
         q.heartbeat_ms.unwrap_or(10000),
@@ -1473,6 +1939,58 @@ async fn handle_stream(
         })
 }
 
+async fn handle_sessions(
+    State(state): State<Arc<AppState>>,
+    Extension(_scope): Extension<TokenScope>,
+) -> Response {
+    let mut sessions = Vec::new();
+    for entry in &state.bridges.entries {
+        let discovery = read_bridge_discovery(&entry.path).ok();
+        let (connected, health) = match ModClient::from_discovery(&entry.path) {
+            Ok(client) => {
+                match tokio::time::timeout(Duration::from_millis(1200), client.health()).await {
+                    Ok(Ok(health)) => (true, Some(health)),
+                    _ => (false, None),
+                }
+            }
+            Err(_) => (false, None),
+        };
+        let session_id = discovery
+            .as_ref()
+            .map(|d| d.session_id.clone())
+            .or_else(|| {
+                health.as_ref().and_then(|h| {
+                    h.get("sessionId")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+            });
+        sessions.push(json!({
+            "id": entry.id,
+            "sessionId": session_id,
+            "primary": entry.primary,
+            "discovery": entry.path.to_string_lossy(),
+            "connected": connected,
+            "pid": discovery.as_ref().map(|d| d.pid)
+                .or_else(|| health.as_ref().and_then(|h| h.get("pid").and_then(|v| v.as_u64()).map(|v| v as u32))),
+            "mode": discovery.as_ref().map(|d| d.mode.clone())
+                .or_else(|| health.as_ref().and_then(|h| h.get("mode").and_then(|v| v.as_str()).map(str::to_string))),
+            "modVersion": discovery.as_ref().map(|d| d.mod_version.clone())
+                .or_else(|| health.as_ref().and_then(|h| h.get("modVersion").and_then(|v| v.as_str()).map(str::to_string))),
+            "map": health.as_ref().and_then(|h| h.get("gameVersion").and_then(|v| v.as_str()).map(str::to_string)),
+            "inGame": health.as_ref().and_then(|h| h.get("inGame").and_then(|v| v.as_bool())),
+            "paused": health.as_ref().and_then(|h| h.get("paused").and_then(|v| v.as_bool())),
+            "tick": health.as_ref().and_then(|h| h.get("tick").and_then(|v| v.as_i64())),
+            "hub": entry.hub.snapshot_status()
+        }));
+    }
+    json_ok(json!({
+        "ok": true,
+        "count": sessions.len(),
+        "defaultSession": state.bridges.default_entry().id,
+        "sessions": sessions
+    }))
+}
 // ---------------------------------------------------------------------------
 // Tool dispatch
 // ---------------------------------------------------------------------------
@@ -1540,6 +2058,9 @@ fn req_str(args: &Value, key: &str) -> Result<String, ToolError> {
 }
 
 async fn get_mod() -> Result<ModClient, ToolError> {
+    if let Ok(client) = CURRENT_MOD.try_with(|c| c.clone()) {
+        return Ok(client);
+    }
     ModClient::from_env().map_err(ToolError::from)
 }
 
@@ -1725,6 +2246,34 @@ async fn dispatch(
             let team = data.get("team").and_then(|v| v.as_str()).unwrap_or("");
             Ok(ToolResult::new(
                 format!("Building #{id} block={block} team={team}"),
+                data,
+            ))
+        }
+        "entity.get_config_schema" => {
+            let building_id = arg_i64(args, "buildingId").or_else(|| arg_i64(args, "building_id"));
+            let x = arg_i64(args, "x").map(|v| v as i32);
+            let y = arg_i64(args, "y").map(|v| v as i32);
+            let block = arg_str(args, "block");
+            if building_id.is_none() && !(x.is_some() && y.is_some()) && block.is_none() {
+                return Err(ToolError::input("provide buildingId, x/y or block"));
+            }
+            let modc = get_mod().await?;
+            let data = modc
+                .config_schema(building_id, x, y, block.as_deref())
+                .await?;
+            let block_name = data.get("block").and_then(|v| v.as_str()).unwrap_or("?");
+            let types = data
+                .get("acceptedTypes")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            Ok(ToolResult::new(
+                format!("Config schema for {block_name}: accepts [{types}]"),
                 data,
             ))
         }
@@ -2993,22 +3542,23 @@ pub async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         disc_path.display()
     );
 
-    let hub = events::EventHub::new();
-    {
-        let hub = hub.clone();
-        tokio::spawn(async move {
-            events::run_upstream(hub).await;
-        });
-    }
+    let rate_limiter = RateLimiter::new(opts.rate_limit.as_deref())
+        .map_err(|e| anyhow::anyhow!("invalid rate limit (expected <requests>/<seconds>): {e}"))?;
+    let scoped_tokens = parse_scoped_tokens(opts.scoped_tokens.as_deref())?;
+    let bridges = BridgeRegistry::new(opts.bridges.clone());
     let state = Arc::new(AppState {
         token: token.clone(),
+        scoped_tokens,
+        read_only: opts.read_only,
+        rate_limiter: Arc::new(rate_limiter),
         started: Instant::now(),
         version: MINDUCTOR_VERSION,
-        hub,
+        bridges,
     });
 
     let app = Router::new()
         .route("/v1/health", get(handle_health))
+        .route("/v1/sessions", get(handle_sessions))
         .route("/v1/tools", get(handle_tools))
         .route("/v1/tools/search", get(handle_search))
         .route("/v1/tools/call", post(handle_call))
@@ -3138,6 +3688,85 @@ mod tests {
         assert_eq!(diff["counts"]["changed"], 1);
         assert_eq!(diff["changed"][0]["a"]["config"], "lead");
         assert_eq!(diff["changed"][0]["b"]["config"], "copper");
+    }
+
+    #[test]
+    fn rate_limit_config_parse_and_window() {
+        assert!(RateLimitConfig::parse("2/1").is_ok());
+        let cfg = RateLimitConfig::parse("2/1").unwrap();
+        assert_eq!(cfg.requests, 2);
+        assert!((cfg.window_secs - 1.0).abs() < 1e-9);
+        assert!(RateLimitConfig::parse("0/1").is_err());
+        assert!(RateLimitConfig::parse("2").is_err());
+        assert!(RateLimitConfig::parse("2/-1").is_err());
+        assert!(RateLimitConfig::parse("x/1").is_err());
+    }
+
+    #[test]
+    fn rate_limiter_enforces_requests_and_retry_after() {
+        let limiter = RateLimiter::new(Some("2/10")).unwrap();
+        let base = Instant::now();
+        assert!(limiter.check_at(base).is_ok());
+        assert!(limiter.check_at(base + Duration::from_millis(100)).is_ok());
+        let retry = limiter
+            .check_at(base + Duration::from_millis(200))
+            .expect_err("third request should be limited");
+        assert!(retry > Duration::from_secs(9));
+        assert!(retry <= Duration::from_secs(10));
+        // After the window has passed, requests are allowed again.
+        assert!(limiter.check_at(base + Duration::from_secs(11)).is_ok());
+        assert!(RateLimiter::new(None).unwrap().check().is_ok());
+        let disabled = RateLimiter::new(None).unwrap();
+        assert!(disabled.describe().is_none());
+        assert_eq!(limiter.describe().unwrap()["requests"], 2);
+    }
+
+    #[test]
+    fn scoped_tokens_parse_and_validate_profiles() {
+        let raw = r#"[
+            {"token":"tok-ro","profile":"builder","include":["game.*"],"exclude":["action.*"],"readOnly":true},
+            {"token":"tok-logic","profile":"logic"}
+        ]"#;
+        let parsed = parse_scoped_tokens(Some(raw)).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "tok-ro");
+        assert!(parsed[0].1.read_only);
+        assert_eq!(parsed[0].1.profile.as_deref(), Some("builder"));
+        assert_eq!(parsed[1].1.profile.as_deref(), Some("logic"));
+        assert!(parse_scoped_tokens(None).unwrap().is_empty());
+        assert!(parse_scoped_tokens(Some("not json")).is_err());
+        assert!(parse_scoped_tokens(Some(r#"[{"token":"x","profile":"nope"}]"#)).is_err());
+        assert!(parse_scoped_tokens(Some(r#"[{"token":"x"},{"token":"x"}]"#)).is_err());
+        let scope = TokenScope {
+            profile: Some("core".into()),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            read_only: true,
+        };
+        assert!(scope
+            .filter()
+            .allows(&spec(
+                "game.get_state",
+                "game",
+                "s",
+                "d",
+                "read",
+                json!({}),
+                vec![]
+            ))
+            .unwrap());
+        assert!(!scope
+            .filter()
+            .allows(&spec(
+                "action.build",
+                "action",
+                "s",
+                "d",
+                "write",
+                json!({}),
+                vec![]
+            ))
+            .unwrap());
     }
 
     #[test]

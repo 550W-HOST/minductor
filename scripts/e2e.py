@@ -18,6 +18,8 @@ import urllib.error
 import urllib.request
 import fcntl
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.parse
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DAEMON_DISC = os.environ.get("MINDUCTOR_DAEMON_DISCOVERY", "")
@@ -100,6 +102,87 @@ def poll_op(op, timeout=6.0):
 
 
 def main():
+    # Start a mock second mod bridge for multi-bridge session routing tests.
+    mock_disc_path = os.environ.get("MINDUCTOR_MOCK_BRIDGE_DISCOVERY", "")
+    mock_port = int(os.environ.get("MINDUCTOR_MOCK_BRIDGE_PORT", "47650"))
+    MOCK_SESSION = "mock-session-0001"
+    mock_server = None
+    if mock_disc_path:
+        class MockBridgeHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt, *args):
+                pass
+            def _send_json(self, obj):
+                data = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                qs = urllib.parse.parse_qs(parsed.query)
+                if path == "/v1/health":
+                    self._send_json({
+                        "ok": True, "protocolVersion": 1, "modVersion": "0.1.0-mock",
+                        "sessionId": MOCK_SESSION, "pid": 999001, "mode": "headless",
+                        "headless": True, "startedAt": 1000, "tick": 5, "inGame": True,
+                        "paused": False, "gameVersion": "MockMap",
+                    })
+                    return
+                if path == "/v1/state":
+                    self._send_json({
+                        "inGame": True, "headless": True, "paused": False, "tick": 5, "wave": 1,
+                        "team": "sharded",
+                        "map": {"name": "MockMap", "width": 64, "height": 64, "mode": "sandbox", "campaign": False},
+                        "rules": {"infiniteResources": True, "waveTimer": False},
+                        "counts": {"units": 0, "buildings": 0, "players": 0},
+                        "core": None, "resources": {}, "assistant": None,
+                    })
+                    return
+                if path == "/v1/stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    def send_chunk(obj):
+                        data = (json.dumps(obj) + "\n").encode()
+                        self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                        self.wfile.flush()
+                    try:
+                        since = int(qs.get("since", ["0"])[0])
+                        if since < 1:
+                            send_chunk({
+                                "seq": 1, "ts": int(time.time() * 1000), "tick": 5,
+                                "type": "mock.ready", "data": {"mock": True},
+                            })
+                        while True:
+                            time.sleep(1.0)
+                            send_chunk({
+                                "seq": 1, "ts": int(time.time() * 1000), "tick": 5,
+                                "type": "heartbeat", "data": {},
+                            })
+                    except Exception:
+                        return
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+        try:
+            mock_server = ThreadingHTTPServer(("127.0.0.1", mock_port), MockBridgeHandler)
+        except OSError as e:
+            fail(f"could not start mock bridge on port {mock_port}: {e}")
+        mock_server.daemon_threads = True
+        threading.Thread(target=mock_server.serve_forever, daemon=True).start()
+        os.makedirs(os.path.dirname(mock_disc_path), exist_ok=True)
+        with open(mock_disc_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "protocolVersion": 1, "modVersion": "0.1.0-mock", "sessionId": MOCK_SESSION,
+                "token": "mock-token", "host": "127.0.0.1", "httpPort": mock_port,
+                "pid": 999001, "mode": "headless", "startedAt": 1000,
+            }, f)
+
     # 1. daemon health / mod connectivity
     st, health = http("GET", "/v1/health")
     if st != 200 or not health.get("ok"):
@@ -549,7 +632,17 @@ def main():
     for key in ("rotation", "dead", "configurable", "potentialEfficiency", "category"):
         if key not in b:
             fail(f"entity.get_building missing enriched field {key}: {b}")
-    ok("debug.damage_building/set_health + action.repair + enriched building info")
+    schema = ok_tool("entity.get_config_schema", {"buildingId": repair_bid})["data"]
+    if schema.get("block") != "sorter" or not schema.get("acceptedTypes"):
+        fail(f"entity.get_config_schema bad schema: {schema}")
+    if "item" not in schema["acceptedTypes"] or "copper" not in schema.get("options", {}).get("items", []):
+        fail(f"config schema missing item options: {schema}")
+    if schema.get("currentConfig") != "lead":
+        fail(f"config schema currentConfig wrong: {schema}")
+    st, bad_schema = tool("entity.get_config_schema", {"block": "conveyor"}, expect_ok=False)
+    if st != 422:
+        fail(f"non-configurable block schema should be 422: {st} {bad_schema}")
+    ok("debug.damage_building/set_health + action.repair + enriched building info + config schema")
 
     # 10e. tech research
     tech_all = ok_tool("content.tech_tree", {"query": "", "limit": 100})["data"]
@@ -702,6 +795,52 @@ def main():
         fail(f"health event hub status missing: {ev_state}")
     ok("events hub batch/filter + 2 concurrent streams + heartbeat + events.watch")
 
+    # 12b. multi-bridge sessions
+    if mock_disc_path:
+        sessions = None
+        mock_entry = None
+        end = time.time() + 8
+        while time.time() < end:
+            st, res = http("GET", "/v1/sessions")
+            if st == 200:
+                sessions = res
+                mock_entry = next((s for s in res.get("sessions", []) if s.get("sessionId") == MOCK_SESSION), None)
+                if mock_entry and mock_entry.get("connected"):
+                    break
+            time.sleep(0.2)
+        if not sessions or not mock_entry:
+            fail(f"/v1/sessions missing mock bridge: {sessions}")
+        if sessions.get("count", 0) < 2:
+            fail(f"/v1/sessions expected >=2 sessions: {sessions}")
+        if mock_entry.get("map") != "MockMap" or mock_entry.get("pid") != 999001 or mock_entry.get("mode") != "headless":
+            fail(f"/v1/sessions mock metadata wrong: {mock_entry}")
+        primary = next((s for s in sessions["sessions"] if s.get("primary")), None)
+        if not primary or primary.get("map") != "Fortress" or not primary.get("connected"):
+            fail(f"/v1/sessions primary metadata wrong: {primary}")
+        if sessions.get("defaultSession") != primary.get("id"):
+            fail(f"/v1/sessions defaultSession wrong: {sessions}")
+        default_state = ok_tool("game.get_state")["data"]
+        if default_state["map"]["name"] != "Fortress":
+            fail(f"default session should route to Fortress: {default_state.get('map')}")
+        st, routed = http("POST", "/v1/tools/call", {"name": "game.get_state", "args": {}, "session": MOCK_SESSION})
+        if st != 200 or routed.get("data", {}).get("map", {}).get("name") != "MockMap":
+            fail(f"session routing by sessionId failed: {st} {routed}")
+        st, routed2 = http("POST", "/v1/tools/call", {"name": "game.get_state", "args": {}, "session": "mock-bridge"})
+        if st != 200 or routed2.get("data", {}).get("map", {}).get("name") != "MockMap":
+            fail(f"session routing by discovery stem failed: {st} {routed2}")
+        st, unknown = http("POST", "/v1/tools/call", {"name": "session.ping", "args": {}, "session": "no-such-session"})
+        if st != 404 or unknown.get("error", {}).get("code") != "session_not_found":
+            fail(f"unknown session should be 404 session_not_found: {st} {unknown}")
+        st, mock_events = http("GET", f"/v1/events?session={MOCK_SESSION}&since=0&timeoutMs=0&max=10")
+        if st != 200 or not mock_events.get("events"):
+            fail(f"mock session events missing: {st} {mock_events}")
+        if mock_events["events"][0].get("type") != "mock.ready" or mock_events["events"][0].get("sessionId") != MOCK_SESSION:
+            fail(f"mock session event/sessionId wrong: {mock_events['events'][0]}")
+        st, mock_stream = http("GET", f"/v1/stream?session={MOCK_SESSION}&since=0&types=mock.*&maxSeconds=1", timeout=8)
+        if st != 200 or "mock.ready" not in json.dumps(mock_stream):
+            fail(f"mock session stream failed: {st} {str(mock_stream)[:200]}")
+        ok("multi-bridge sessions (/v1/sessions + sessionId/stem routing + mock events)")
+
     # 13. CLI smoke
     bin_cli = os.path.join(REPO, "target/debug/minductor")
     env = os.environ.copy()
@@ -711,7 +850,12 @@ def main():
     out = subprocess.run([bin_cli, "api", "search", "mlog", "--limit", "5"], env=env, capture_output=True, text=True, timeout=20)
     if out.returncode != 0 or "logic.validate_mlog" not in out.stdout:
         fail(f"CLI search mlog failed: {out.returncode} {out.stdout} {out.stderr}")
-    ok("CLI doctor + api search")
+    out = subprocess.run([bin_cli, "sessions"], env=env, capture_output=True, text=True, timeout=20)
+    if out.returncode != 0 or "sessions:" not in out.stdout or "bridge" not in out.stdout:
+        fail(f"CLI sessions failed: {out.returncode} {out.stdout} {out.stderr}")
+    if mock_disc_path and "MockMap" not in out.stdout:
+        fail(f"CLI sessions did not list mock bridge: {out.stdout}")
+    ok("CLI doctor + api search + sessions")
 
     # 14. MCP stdio smoke
     bin_mcp = os.path.join(REPO, "target/debug/minductor-mcp")
@@ -996,6 +1140,130 @@ def main():
         except Exception:
             pass
 
+    # 14c. daemon security: read-only, rate limit, scoped tokens
+    sec_port = int(os.environ.get("MINDUCTOR_SECURITY_DAEMON_PORT", "47641"))
+    sec_disc = os.path.join(os.environ.get("MINDUCTOR_DEV_DIR", ".minductor/dev"), "run", "sec-daemon.json")
+    if os.path.exists(sec_disc):
+        os.remove(sec_disc)
+    sec_env = env.copy()
+    sec_env["MINDUCTOR_BRIDGES"] = env.get("MINDUCTOR_DISCOVERY", "")
+    sec_env["MINDUCTOR_DAEMON_TOKENS"] = json.dumps([
+        {"token": "scoped-core", "profile": "core", "readOnly": True},
+        {"token": "scoped-logic", "profile": "logic"},
+    ])
+    bin_daemon = os.path.join(REPO, "target/debug/minductord")
+    sec_proc = subprocess.Popen(
+        [bin_daemon, "--port", str(sec_port), "--discovery", sec_disc,
+         "--read-only", "--rate-limit", "2/2"],
+        env=sec_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        sec_token = None
+        end = time.time() + 8
+        while time.time() < end:
+            if sec_proc.poll() is not None:
+                fail("security daemon exited early")
+            if os.path.exists(sec_disc):
+                try:
+                    with open(sec_disc, "r", encoding="utf-8") as f:
+                        sec_token = json.load(f).get("token")
+                    if sec_token:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.15)
+        if not sec_token:
+            fail("security daemon discovery missing")
+        sec_base = f"http://127.0.0.1:{sec_port}"
+
+        def sec_http(method, path, body=None, token=sec_token, timeout=10):
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(
+                sec_base + path, data=data, method=method,
+                headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode()
+                    return resp.status, dict(resp.headers), (json.loads(raw) if raw else None)
+            except urllib.error.HTTPError as e:
+                raw = e.read().decode()
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError:
+                    parsed = raw
+                return e.code, dict(e.headers), parsed
+
+        st, _, health = sec_http("GET", "/v1/health")
+        if st != 200 or not health.get("daemon", {}).get("readOnly") or not health.get("daemon", {}).get("rateLimit"):
+            fail(f"security daemon health wrong: {st} {health}")
+        # write/admin tools rejected by read-only before consuming rate quota
+        st, _, ro = sec_http("POST", "/v1/tools/call", {"name": "action.stop", "args": {}})
+        if st != 403 or ro.get("error", {}).get("code") != "read_only":
+            fail(f"read-only should reject action.stop with 403 read_only: {st} {ro}")
+        st, _, ro_admin = sec_http("POST", "/v1/tools/call", {"name": "game.set_rules", "args": {"waveSpacing": 1}})
+        if st != 403 or ro_admin.get("error", {}).get("code") != "read_only":
+            fail(f"read-only should reject admin tool: {st} {ro_admin}")
+        # scoped token profile restriction on listing and calls
+        st, _, scoped_tools = sec_http("GET", "/v1/tools", token="scoped-core")
+        if st != 200:
+            fail(f"scoped-core /v1/tools failed: {st} {scoped_tools}")
+        scoped_names = {t["name"] for t in scoped_tools.get("tools", [])}
+        if "game.get_state" not in scoped_names or "action.build" in scoped_names or "logic.list_processors" in scoped_names:
+            fail(f"scoped-core tool list not restricted: {sorted(scoped_names)}")
+        st, _, scoped_deny = sec_http("POST", "/v1/tools/call", {"name": "logic.list_processors", "args": {}}, token="scoped-core")
+        if st != 403 or scoped_deny.get("error", {}).get("code") != "tool_not_allowed":
+            fail(f"scoped token should deny out-of-profile tool: {st} {scoped_deny}")
+        st, _, unauth = sec_http("GET", "/v1/health", token="wrong-token")
+        if st != 401:
+            fail(f"invalid token should be 401: {st} {unauth}")
+        # rate limit: 2 requests / 2 seconds on tool calls; health/events/sessions exempt
+        st, _, p1 = sec_http("POST", "/v1/tools/call", {"name": "session.ping", "args": {}})
+        if st != 200:
+            fail(f"rate limit request 1 failed: {st} {p1}")
+        st, _, p2 = sec_http("POST", "/v1/tools/call", {"name": "session.ping", "args": {}})
+        if st != 200:
+            fail(f"rate limit request 2 failed: {st} {p2}")
+        st, hdrs, limited = sec_http("POST", "/v1/tools/call", {"name": "session.ping", "args": {}}, token="scoped-core")
+        retry_after = hdrs.get("Retry-After") or hdrs.get("retry-after")
+        if st != 429 or limited.get("error", {}).get("code") != "rate_limited" or not limited["error"].get("retryable") or not retry_after:
+            fail(f"rate limit 3rd request should be 429 retryable + Retry-After: {st} {hdrs} {limited}")
+        st, _, _ = sec_http("GET", "/v1/health")
+        if st != 200:
+            fail(f"health endpoint should not be rate limited: {st}")
+        st, _, _ = sec_http("GET", "/v1/events?since=-1&timeoutMs=0&max=1")
+        if st != 200:
+            fail(f"events endpoint should not be rate limited: {st}")
+        st, _, _ = sec_http("GET", "/v1/sessions")
+        if st != 200:
+            fail(f"sessions endpoint should not be rate limited: {st}")
+        time.sleep(2.15)
+        st, _, p_after = sec_http("POST", "/v1/tools/call", {"name": "session.ping", "args": {}}, token="scoped-logic")
+        if st != 200:
+            fail(f"rate limit should reset after window: {st} {p_after}")
+        st, _, logic_deny = sec_http("POST", "/v1/tools/call", {"name": "logic.list_processors", "args": {}}, token="scoped-logic")
+        if st not in (200, 429):
+            fail(f"scoped-logic read tool unexpected status: {st} {logic_deny}")
+        ok("daemon read-only + rate limit (429/Retry-After) + scoped tokens")
+    finally:
+        if sec_proc.poll() is None:
+            sec_proc.terminate()
+            try:
+                sec_proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                sec_proc.kill()
+                sec_proc.wait(timeout=2)
+        try:
+            sec_proc.stdout.close()
+            sec_proc.stderr.close()
+        except Exception:
+            pass
+        if os.path.exists(sec_disc):
+            try:
+                os.remove(sec_disc)
+            except OSError:
+                pass
+
     # 15. TUI PTY smoke
     env_tui = os.environ.copy()
     env_tui.setdefault("TERM", "xterm-256color")
@@ -1062,6 +1330,9 @@ def main():
         if proc.poll() is None:
             proc.kill()
 
+    if mock_server is not None:
+        mock_server.shutdown()
+        mock_server.server_close()
     print(f"E2E PASS ({len(PASS)} checks)")
 
 

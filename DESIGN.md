@@ -85,6 +85,7 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 | `POST /v1/logic/processors/{id}/links` | `{links:[{x,y,name?}]}`：校验目标建筑/范围/重名，替换 links、重建 linkMap 并 `updateLinks()` |
 | `GET /v1/tech` | 科技树节点（新增 `researched` 显式研究状态、`alwaysUnlocked`、`unlocked` 等） |
 | `GET /v1/frame?format=png\|jpeg\|rgba&width=&height=` | 桌面 mod framebuffer 抓帧（headless 返回 501 unsupported）；返回 format/mimeType/data(base64)/bytes/width/height/sourceWidth/sourceHeight |
+| `GET /v1/config/schema?buildingId=&x=&y=&block=` | 可配置方块 schema：acceptedTypes（item/liquid/block/unit/integer/boolean/string）、可用 options、currentConfig（供 action.configure 安全选择值） |
 | `POST /v1/schematics/rotate` | `{base64, rotation(0..3)}` → `Schematics.rotate` 后重新编码，返回 base64 + 完整 info/tiles |
 
 约束：area 的 `w,h > 0` 且必须在地图内，`w*h <= 32768`（`MAX_AREA_TILES`）；tile 越界返回 404；游戏线程等待超时返回 503 `game_timeout`。
@@ -173,13 +174,14 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 
 | 路由 | 说明 |
 | --- | --- |
-| `GET /v1/health` | daemon `{pid,version,uptimeSeconds}` 与 mod 探测结果 `{connected,health?,error?,discovery}` |
+| `GET /v1/health` | daemon `{pid,version,uptimeSeconds,readOnly,rateLimit}`、默认 bridge 探测结果与事件 hub 状态、`sessions` 数量 |
+| `GET /v1/sessions` | 多 bridge 会话列表：`{ok,count,defaultSession,sessions:[{id,sessionId,primary,discovery,connected,pid,mode,modVersion,map,inGame,paused,tick,hub}]}`（不暴露 token） |
 | `GET /v1/tools?profile=&include=&exclude=` | 过滤后的工具列表 `{ok,count,profile?,tools:[ToolSpec]}` |
 | `GET /v1/tools/search?q=&category=&limit=&profile=&include=&exclude=` | 不区分大小写关键词搜索，返回按 score 排序的 `ToolSearchHit[]` |
 | `GET /v1/tools/{name}` | 工具详情 `{ok,tool}`；支持下划线转点号回退 |
-| `POST /v1/tools/call` | body `ToolCallRequest{name,args,profile?,include?,exclude?}`，返回 ToolResult 或错误 |
-| `GET /v1/events` | 代理 mod `/v1/events`（透传原始 JSON） |
-| `GET /v1/stream` | 代理 mod `/v1/stream` NDJSON 流（`Body::from_stream`），客户端断开流即 drop |
+| `POST /v1/tools/call` | body `ToolCallRequest{name,args,profile?,include?,exclude?,session?}`，返回 ToolResult 或错误；`session` 路由到对应 bridge，缺失/未知返回 404 `session_not_found` |
+| `GET /v1/events?session=` | 从对应 bridge 的事件 hub 批量读取（默认主会话） |
+| `GET /v1/stream?session=` | 对应 bridge 事件的 NDJSON 流（每 bridge 独立 hub，订阅者独立游标） |
 
 错误状态映射：
 
@@ -237,6 +239,7 @@ allowed(tool) = profile_allows(category)
 | `entity.get_unit` | entity | read | `{id}` |
 | `entity.list_buildings` | entity | read | `{team?,limit?,offset?}` |
 | `entity.get_building` | entity | read | `{id}` → 含 rotation/dead/power/status/configurable/category 与工厂 `factory`（plan/plans/progress/queue） |
+| `entity.get_config_schema` | entity | read | `{buildingId?\|x,y?,block?}` → acceptedTypes/options/currentConfig |
 | `content.list` | content | read | `{type?,query?,limit?,offset?}` |
 | `content.get` | content | read | `{type,name}` |
 | `content.tech_tree` | content | read | `{query?,limit?,offset?}` |
@@ -292,9 +295,23 @@ allowed(tool) = profile_allows(category)
 - `ascii`：`data.ascii` 与 `text` 均为 ASCII 图；
 - 未知 format → 400；渲染校验失败 → 400。
 
+### 5.4.1 安全与限流（daemon）
+
+- **只读模式**：`--read-only` / `MINDUCTOR_DAEMON_READ_ONLY=1`。所有 risk 为 `write` 或 `admin` 的工具调用在 spec 解析后立即返回 403 `{"error":{"code":"read_only","category":"rule","retryable":false}}`（在配额消耗前）；`/v1/tools` 响应带 `readOnly`，`/v1/health` 的 `daemon.readOnly` 暴露状态。CLI `daemon/up`、MCP `--read-only` 可透传/校验。
+- **速率限制**：`MINDUCTOR_DAEMON_RATE_LIMIT=<requests>/<seconds>` 或 `--rate-limit`。滑动窗口限流仅作用于通过只读/权限检查后的 `/v1/tools/call`；超限返回 429 + header `Retry-After: <seconds>` + `{"ok":false,"error":{"code":"rate_limited","category":"rule","message":"...","retryable":true}}`；`/v1/health`、`/v1/sessions`、`/v1/events`、`/v1/stream`、`/v1/tools` 列表/搜索不受限。`RateLimiter` 使用可注入时钟做单元测试。
+- **scoped token**：可选 `MINDUCTOR_DAEMON_TOKENS` JSON 或 `MINDUCTOR_DAEMON_TOKENS_FILE`：
+  ```json
+  [{"token":"tok-ro","profile":"builder","include":["game.*"],"exclude":["action.*"],"readOnly":true}]
+  ```
+  每项映射到独立 `TokenScope{profile,include,exclude,read_only}`；discovery 中主 token 始终为完整权限（向后兼容）。认证中间件按 token 解析 scope 并注入请求扩展；工具列出/搜索/描述/调用同时应用 token scope 与请求自带 profile/include/exclude 的交集，scoped `readOnly` 等同全局只读。非法/重复 token 或未知 profile 在 daemon 启动时报错。
+- **错误类别**：`input/rule/game/transport/internal/auth`；限流与只读均为 `rule` 类，便于 agent 区分参数/游戏/策略错误。
+
 ### 5.5 事件 hub（daemon）
 
-daemon 启动时创建一个上游任务 `run_upstream` 持续连接 mod `/v1/stream?since=...`，把事件写入内存 ring（容量 4096）。`/v1/events`、`/v1/stream`、`events.watch` 工具全部从 hub 读取：
+daemon 支持多 bridge：默认路径来自 `MINDUCTOR_DISCOVERY`，或通过 `MINDUCTOR_BRIDGES`（逗号分隔文件） / `MINDUCTOR_BRIDGES_DIR`（扫描 `*.json`）配置多个 discovery。每个 bridge 拥有独立的 `EventHub` 与上游任务 `run_upstream_for_path`；主会话（列表第一项）保持所有旧接口默认行为。
+
+- 会话解析：`session` 参数可为 discovery 中的 `sessionId`、discovery 文件 stem（如 `mock-bridge`）或 `default`；`ToolCallRequest.session`、`/v1/events?session=`、`/v1/stream?session=` 均按此路由。工具 dispatch 通过 tokio task-local `CURRENT_MOD` 注入对应 `ModClient`，因此所有查询/动作/渲染工具自动作用在选定 bridge 上；`events.watch` 使用对应 bridge 的 hub。`GET /v1/sessions` 实时读取每个 discovery + 1.2s 超时 health 探测，返回 sessionId/pid/mode/map/connected/hub 状态。
+- 单上游任务 `run_upstream_for_path` 持续连接 mod `/v1/stream?since=...`，把事件写入内存 ring（容量 4096）。`/v1/events`、`/v1/stream`、`events.watch` 工具全部从对应 hub 读取：
 
 - **游标/回放**：`since<0` 从当前 `latestSeq` 之后开始；`since>=0` 从该 seq 之后开始；`since=0` 可回放 ring 内最旧到最新事件。`gap` 在 `oldestSeq > 0 && cursor < oldestSeq-1` 时为 true。
 - **多订阅 fan-out**：每个 `/v1/stream` 订阅者有独立任务、游标与有界 channel；客户端断开时任务结束。慢客户端只在自身 channel 上阻塞，不影响上游 mod 流或其它客户端；若落后 ring，会先收到 `stream.gap`（`reason: buffer_overflow`）并跳到 `oldestSeq-1`。
@@ -390,15 +407,16 @@ daemon 启动时创建一个上游任务 `run_upstream` 持续连接 mod `/v1/st
 
 ## 10. 安全模型
 
-- 默认只监听 loopback；token 随机生成、文件权限 `0600`、父目录 `0700`；所有端点强制 Bearer 鉴权（常量时间比较）。
-- profile/include/exclude 是权限边界而非仅 UI 提示：列表与调用都会校验；写工具标注 `risk=write`，`admin` 保留给危险/调试操作；`debug.*` 额外要求 mod 侧 `MINDUCTOR_ENABLE_DEBUG=1`，默认拒绝并返回 403 `debug_disabled`。
-- daemon 不执行任意游戏代码，只转发白名单动作；mod 对坐标、范围、资源、解锁、放置合法性做游戏侧校验。
-- 风险点与缓解：loopback 上的其他本机进程若可读 discovery 即可获得 token，因此依赖用户目录权限；未来可加入按工具审批/速率限制/只读模式。
+- 默认只监听 loopback；token 随机生成、文件权限 `0600`、父目录 `0700`；所有端点强制 Bearer 鉴权。
+- profile/include/exclude 是权限边界而非仅 UI 提示：列表/搜索/描述/调用都会校验；写工具标注 `risk=write`，`admin` 保留给危险/调试操作；`debug.*` 额外要求 mod 侧 `MINDUCTOR_ENABLE_DEBUG=1`，默认拒绝并返回 403 `debug_disabled`。
+- daemon 只读模式、工具调用滑动窗口限流（429 + Retry-After）、scoped token（profile/include/exclude/readOnly）与主 token 兼容；健康检查/事件流不受限流影响。
+- daemon 不执行任意游戏代码，只转发白名单动作；mod 对坐标、范围、资源、解锁、放置合法性做游戏侧校验；`game.set_rules` 仅 admin/debug 且白名单字段校验。
+- 风险点与缓解：loopback 上的其他本机进程若可读 discovery 即可获得 token，因此依赖用户目录权限；跨节点/多租户部署仍需网关鉴权、TLS 与配额策略（当前未实现）。
 
 ## 11. 路线图
 
 - **桌面真实帧**：桌面 mod `/v1/frame` 与 daemon `view.get_frame` 代码路径已完成编译验证，待有 DISPLAY/GL 的桌面机器实测；headless 保持 501。
-- **流式进阶**：状态/区域增量订阅（delta）、多游戏会话 hub 路由（当前 hub 单上游、session 变化重置）、MCP HTTP 会话持久化/多节点。
+- **流式进阶**：状态/区域增量订阅（delta）、MCP HTTP 会话持久化/多节点；多 bridge 路由与每 bridge 独立 hub 已实现（静态发现路径）。
 - **更多动作**：工厂队列插入/取消、payload/物流细粒度操作；`possess/release`、白名单 `game.set_rules`（debug/admin）、schematic 旋转/差异已实现。
 - **蓝图进阶**：schematic 旋转/差异对比/成本校验/批量放置策略与结构搜索。
 - **mlog 进阶**：display/links 可视化、代码模板、跳转/指令级严格校验与调试器。

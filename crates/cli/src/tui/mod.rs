@@ -81,6 +81,7 @@ async fn call_tool(
         profile: None,
         include: None,
         exclude: None,
+        session: None,
     };
     match tokio::time::timeout(Duration::from_secs(5), daemon.tool_call(&req)).await {
         Ok(Ok(res)) => Ok(res),

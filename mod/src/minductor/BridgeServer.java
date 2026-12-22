@@ -264,6 +264,15 @@ public final class BridgeServer {
             exchange.sendJson(200, bridge.schematicRotate(base64Value.asString(), rotationValue.asInt()));
             return;
         }
+        if (path.equals("/v1/config/schema")) {
+            requireMethod(method, "GET");
+            int buildingId = request.paramInt("buildingId", -1);
+            int x = request.paramInt("x", -1);
+            int y = request.paramInt("y", -1);
+            String block = request.param("block", "");
+            exchange.sendJson(200, bridge.configSchemaJson(buildingId, x, y, block));
+            return;
+        }
         if (path.equals("/v1/frame")) {
             requireMethod(method, "GET");
             String format = request.param("format", "png");

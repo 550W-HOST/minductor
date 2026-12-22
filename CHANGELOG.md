@@ -5,6 +5,9 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 ## [Unreleased]
 
 ### Added
+- **Daemon security**: read-only mode (`--read-only` / `MINDUCTOR_DAEMON_READ_ONLY=1`; write/admin tools return 403 `read_only`; CLI daemon/up and MCP flags); configurable sliding-window rate limit (`--rate-limit` / `MINDUCTOR_DAEMON_RATE_LIMIT=<requests>/<seconds>`, 429 + `retryable:true` + `Retry-After`, health/events/streams/sessions exempt); optional scoped tokens via `MINDUCTOR_DAEMON_TOKENS[_FILE]` (JSON `{token,profile?,include?,exclude?,readOnly?}`) with discovery master token compatibility. Unit tests + security daemon e2e.
+- **Multi-bridge session routing**: `MINDUCTOR_BRIDGES` / `MINDUCTOR_BRIDGES_DIR` discovery lists, per-bridge event hubs/upstream tasks, `GET /v1/sessions`, optional `session` on ToolCallRequest and `/v1/events` / `/v1/stream` (sessionId or discovery stem; default primary preserved), `CURRENT_MOD` task-local dispatch routing; client/CLI (`sessions`, `--session`) and MCP `--session` options. E2E starts a mock second bridge and verifies `/v1/sessions`, tool/event routing and unknown-session 404.
+- **entity.get_config_schema**: mod `/v1/config/schema` + client + daemon tool returning accepted config types, available item/liquid/block/unit/boolean options and currentConfig for safe `action.configure`. E2E verifies sorter schema and non-configurable block error.
 - **MCP resource subscriptions / server-initiated notifications (Streamable HTTP)**: HTTP `initialize` advertises `resources.subscribe=true`; `resources/subscribe` / `resources/unsubscribe` for `minductor://events` (daemon `/v1/stream` background task, `notifications/resources/updated` + `notifications/message` per event, exponential reconnect) and `minductor://state` (1s poll + change detection). GET `/mcp` SSE now carries server-initiated `event: message` notifications plus keepalive; per-session bounded broadcast (128) with lagged-resource re-read hints; unsubscribe aborts tasks; DELETE closes SSE; permission checks against profile/include/exclude; stdio returns -32601 with explanation. Unit tests + e2e subscription/unsubscribe/session-stop checks.
 - **game.set_rules (admin/debug)**: whitelisted rule updates with type/range validation and atomic application, returns updated rules snapshot identical to `game.get_rules`; admin-only (`debug` category) + `MINDUCTOR_ENABLE_DEBUG=1`; `rules.updated` event. E2E verifies update/restore + invalid field/type.
 - **Schematic rotate/diff**: `schematic.rotate {base64, rotation 0..3}` (mod `/v1/schematics/rotate`, client method, `Schematics.rotate`) returns rotated base64 + info; `schematic.diff {a,b}` compares tiles (added/missing/changed block/rotation/config + dimension changes), with Rust unit tests. E2E verifies rotation change detection, identical schematics and invalid inputs.
@@ -26,10 +29,10 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 - **Engineering**
   - `.github/workflows/ci.yml` (Temurin 17 + Rust fmt/clippy/test + Mindustry v160.8 server jar sha256 + isolated integration + artifact upload).
   - `just fmt`, `just clippy`, `just ci`; integration script supports `JAVA_HOME` (CI) and local `tools/jdk-17` layouts.
-  - Integration suite expanded to 25 checks (repair/research/factory, possess/release, logic links, schematic rotate/diff, game.set_rules, event hub multi-subscriber/heartbeat/filter, MCP stdio + Streamable HTTP + resource subscriptions, headless `view.get_frame` 501).
+  - Integration suite expanded to 27 checks (adding multi-bridge mock routing, security daemon read-only/rate-limit/scoped tokens, config schema, CLI sessions).
 
 ### Notes
-- 59 daemon tools total.
+- 60 daemon tools total.
 - Desktop framebuffer capture is compile-verified and unit-tested on the daemon parsing side, but not exercised on a machine with DISPLAY/GL in this batch.
 - MCP server-initiated resource subscriptions are supported on Streamable HTTP only; stdio keeps request/response + resources/read and rejects `resources/subscribe` with -32601.
 - `game.set_rules` is restricted to admin profile (`debug` category) and requires `MINDUCTOR_ENABLE_DEBUG=1`.

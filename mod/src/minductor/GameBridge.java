@@ -786,7 +786,8 @@ public final class GameBridge {
                 "/v1/tile", "/v1/area", "/v1/content", "/v1/units", "/v1/buildings",
                 "/v1/actions", "/v1/events", "/v1/stream", "/v1/logic/processors",
                 "/v1/logic/validate", "/v1/logic/memories", "/v1/schematics/info",
-                "/v1/schematics/export", "/v1/tech", "/v1/waves", "/v1/rules", "/v1/frame"}) {
+                "/v1/schematics/export", "/v1/tech", "/v1/waves", "/v1/rules", "/v1/frame",
+                "/v1/config/schema"}) {
             endpoints.add(endpoint);
         }
         return Jval.newObject()
@@ -2130,6 +2131,90 @@ public final class GameBridge {
                 throw new ApiException(503, "frame_capture_failed",
                         "Desktop framebuffer capture failed: " + error.getMessage());
             }
+        });
+    }
+
+    public Jval configSchemaJson(int buildingId, int x, int y, String blockName) throws ApiException {
+        return call(() -> {
+            Building building = null;
+            Block block = null;
+            Object current = null;
+            if (buildingId >= 0) {
+                building = findBuildingById(buildingId);
+                if (building == null) throw new ApiException(404, "building_not_found", "Building not found: " + buildingId);
+            } else if (x >= 0 && y >= 0) {
+                if (!inBounds(x, y)) throw new ApiException(400, "out_of_bounds", "Tile is outside the map");
+                Tile tile = Vars.world.tile(x, y);
+                building = tile == null ? null : tile.build;
+                if (building == null) throw new ApiException(404, "building_not_found", "No building at " + x + "," + y);
+            }
+            if (building != null) {
+                block = building.block;
+                try { current = building.config(); } catch (Throwable ignored) {}
+            } else if (blockName != null && !blockName.isEmpty()) {
+                block = Vars.content.block(blockName);
+                if (block == null) throw new ApiException(404, "block_not_found", "Unknown block: " + blockName);
+            } else {
+                throw new ApiException(400, "bad_request", "Provide buildingId, x/y or block");
+            }
+            if (block == null || !block.configurable) {
+                throw new ApiException(422, "not_configurable",
+                        "Block is not configurable: " + (block == null ? "unknown" : block.name));
+            }
+            Jval accepted = Jval.newArray();
+            Jval options = Jval.newObject();
+            boolean acceptsItem = block.configurations != null && block.configurations.containsKey(Item.class);
+            boolean acceptsLiquid = block.configurations != null && block.configurations.containsKey(Liquid.class);
+            boolean acceptsBlock = block.configurations != null && block.configurations.containsKey(Block.class);
+            boolean acceptsUnit = block.configurations != null && block.configurations.containsKey(UnitType.class);
+            boolean acceptsInteger = block.configurations != null && block.configurations.containsKey(Integer.class);
+            boolean acceptsBoolean = block.configurations != null && block.configurations.containsKey(Boolean.class);
+            boolean acceptsString = block.configurations != null && block.configurations.containsKey(String.class);
+            if (acceptsItem) {
+                accepted.add("item");
+                Jval arr = Jval.newArray();
+                for (Item item : Vars.content.items()) if (item != null) arr.add(item.name);
+                options.put("items", arr);
+            }
+            if (acceptsLiquid) {
+                accepted.add("liquid");
+                Jval arr = Jval.newArray();
+                for (Liquid liquid : Vars.content.liquids()) if (liquid != null) arr.add(liquid.name);
+                options.put("liquids", arr);
+            }
+            if (acceptsBlock) {
+                accepted.add("block");
+                Jval arr = Jval.newArray();
+                for (Block b : Vars.content.blocks()) if (b != null) arr.add(b.name);
+                options.put("blocks", arr);
+            }
+            if (acceptsUnit) {
+                accepted.add("unit");
+                Jval arr = Jval.newArray();
+                for (UnitType u : Vars.content.units()) if (u != null) arr.add(u.name);
+                options.put("units", arr);
+            }
+            if (acceptsInteger) accepted.add("integer");
+            if (acceptsBoolean) {
+                accepted.add("boolean");
+                options.put("booleans", Jval.newArray().add(true).add(false));
+            }
+            if (acceptsString) accepted.add("string");
+            Jval out = Jval.newObject()
+                    .put("block", block.name)
+                    .put("localizedName", block.localizedName == null ? "" : block.localizedName)
+                    .put("configurable", true)
+                    .put("acceptedTypes", accepted)
+                    .put("options", options)
+                    .put("hint", "Pass one of these values (item/liquid/block/unit name, number, boolean or string) as config to action.configure");
+            if (building != null) {
+                out.put("buildingId", building.id)
+                        .put("x", building.tileX())
+                        .put("y", building.tileY())
+                        .put("team", building.team == null ? "" : building.team.name);
+                if (current != null) out.put("currentConfig", String.valueOf(current));
+            }
+            return out;
         });
     }
 

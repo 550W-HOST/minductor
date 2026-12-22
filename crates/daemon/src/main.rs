@@ -27,8 +27,34 @@ fn main() {
                     i += 1;
                 }
             }
+            "--read-only" => {
+                opts.read_only = true;
+            }
+            "--rate-limit" => {
+                if let Some(v) = args.get(i + 1) {
+                    opts.rate_limit = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--bridges" => {
+                if let Some(v) = args.get(i + 1) {
+                    opts.bridges = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect();
+                    i += 1;
+                }
+            }
+            "--scoped-tokens" => {
+                if let Some(v) = args.get(i + 1) {
+                    opts.scoped_tokens = Some(v.clone());
+                    i += 1;
+                }
+            }
             "--help" | "-h" => {
-                println!("Usage: minductord [--bind ADDR] [--port PORT] [--discovery PATH]");
+                println!("Usage: minductord [--bind ADDR] [--port PORT] [--discovery PATH] [--read-only] [--rate-limit N/S] [--bridges A,B] [--scoped-tokens JSON|FILE]");
                 return;
             }
             _ => {}

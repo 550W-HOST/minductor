@@ -269,6 +269,28 @@ impl ModClient {
     pub async fn building(&self, id: i64) -> Result<Value, ClientError> {
         self.get(&format!("/v1/buildings/{id}"), &[]).await
     }
+    pub async fn config_schema(
+        &self,
+        building_id: Option<i64>,
+        x: Option<i32>,
+        y: Option<i32>,
+        block: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let mut q = Vec::new();
+        if let Some(id) = building_id {
+            q.push(("buildingId", id.to_string()));
+        }
+        if let Some(x) = x {
+            q.push(("x", x.to_string()));
+        }
+        if let Some(y) = y {
+            q.push(("y", y.to_string()));
+        }
+        if let Some(block) = block {
+            q.push(("block", block.to_string()));
+        }
+        self.get("/v1/config/schema", &q).await
+    }
     pub async fn frame(
         &self,
         format: &str,
@@ -520,6 +542,10 @@ impl DaemonClient {
         self.get("/v1/health", &[]).await
     }
 
+    pub async fn sessions(&self) -> Result<Value, ClientError> {
+        self.get("/v1/sessions", &[]).await
+    }
+
     pub async fn tools(
         &self,
         profile: Option<&str>,
@@ -586,6 +612,18 @@ impl DaemonClient {
         timeout_ms: i64,
         max: i64,
     ) -> Result<Value, ClientError> {
+        self.events_session(None, since, types, timeout_ms, max)
+            .await
+    }
+
+    pub async fn events_session(
+        &self,
+        session: Option<&str>,
+        since: i64,
+        types: &str,
+        timeout_ms: i64,
+        max: i64,
+    ) -> Result<Value, ClientError> {
         let mut q = vec![
             ("since", since.to_string()),
             ("timeoutMs", timeout_ms.to_string()),
@@ -594,11 +632,26 @@ impl DaemonClient {
         if !types.is_empty() {
             q.push(("types", types.to_string()));
         }
+        if let Some(s) = session {
+            q.push(("session", s.to_string()));
+        }
         self.get("/v1/events", &q).await
     }
 
     pub async fn open_stream(
         &self,
+        since: i64,
+        types: &str,
+        heartbeat_ms: i64,
+        max_seconds: i64,
+    ) -> Result<reqwest::Response, ClientError> {
+        self.open_stream_session(None, since, types, heartbeat_ms, max_seconds)
+            .await
+    }
+
+    pub async fn open_stream_session(
+        &self,
+        session: Option<&str>,
         since: i64,
         types: &str,
         heartbeat_ms: i64,
@@ -613,6 +666,9 @@ impl DaemonClient {
         }
         if max_seconds > 0 {
             q.push(("maxSeconds", max_seconds.to_string()));
+        }
+        if let Some(s) = session {
+            q.push(("session", s.to_string()));
         }
         let url = format!("{}/v1/stream", self.base_url);
         let qref: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();

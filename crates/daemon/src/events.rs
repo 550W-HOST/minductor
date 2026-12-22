@@ -438,13 +438,14 @@ impl EventHub {
     }
 }
 
-/// Single upstream task: keeps one mod `/v1/stream` connection alive and feeds
-/// the daemon hub. Reconnects with backoff and resets on session change.
-pub async fn run_upstream(hub: Arc<EventHub>) {
+/// Single upstream task for one bridge discovery file: keeps one mod
+/// `/v1/stream` connection alive and feeds the daemon hub. Reconnects with
+/// backoff and resets on session change.
+pub async fn run_upstream_for_path(hub: Arc<EventHub>, path: std::path::PathBuf) {
     let mut backoff_ms: u64 = 500;
     let mut session_for_cursor: Option<String> = None;
     loop {
-        let client = match ModClient::from_env() {
+        let client = match ModClient::from_discovery(&path) {
             Ok(c) => c,
             Err(e) => {
                 hub.set_upstream_status(false, Some(e.to_string()));
