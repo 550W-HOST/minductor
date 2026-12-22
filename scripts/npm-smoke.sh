@@ -10,8 +10,11 @@ VERSION="$(node -p "require('$REPO_DIR/npm/minductor-mcp/package.json').version"
 
 log() { printf '[npm-smoke] %s\n' "$*"; }
 
-MAIN_TGZ="$OUT_DIR/550w-host-minductor-mcp-$VERSION.tgz"
-PLATFORM_TGZ="$OUT_DIR/550w-host-minductor-mcp-$HOST-$VERSION.tgz"
+MAIN_NAME="$(node -p "require('$REPO_DIR/npm/minductor-mcp/package.json').name")"
+MAIN_SLUG="${MAIN_NAME#@}"
+MAIN_SLUG="${MAIN_SLUG//\//-}"
+MAIN_TGZ="$OUT_DIR/$MAIN_SLUG-$VERSION.tgz"
+PLATFORM_TGZ="$OUT_DIR/$MAIN_SLUG-$HOST-$VERSION.tgz"
 [[ -f "$MAIN_TGZ" ]] || { echo "[npm-smoke] missing $MAIN_TGZ (run scripts/npm-pack.sh first)" >&2; exit 1; }
 [[ -f "$PLATFORM_TGZ" ]] || { echo "[npm-smoke] missing $PLATFORM_TGZ (run scripts/npm-pack.sh first)" >&2; exit 1; }
 
@@ -21,7 +24,7 @@ log "installing tarballs into $SMOKE_DIR"
 npm install --prefix "$SMOKE_DIR" --no-audit --no-fund --loglevel=error --omit=optional "$PLATFORM_TGZ"
 npm install --prefix "$SMOKE_DIR" --no-audit --no-fund --loglevel=error --omit=optional "$MAIN_TGZ"
 
-LAUNCHER="$SMOKE_DIR/node_modules/@550w-host/minductor-mcp/bin/minductor-mcp.js"
+LAUNCHER="$SMOKE_DIR/node_modules/$MAIN_NAME/bin/minductor-mcp.js"
 [[ -f "$LAUNCHER" ]] || { echo "[npm-smoke] launcher missing at $LAUNCHER" >&2; exit 1; }
 
 log "launcher --help"

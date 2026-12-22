@@ -47,7 +47,7 @@ function requirePlatformDir() {
     );
   }
 
-  const pkgName = `@550w-host/minductor-mcp-${key}`;
+  const pkgName = `@puqing-works/minductor-mcp-${key}`;
   const requireFromHere = createRequire(__filename);
   let pkgJson;
   try {

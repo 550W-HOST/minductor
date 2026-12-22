@@ -30,7 +30,7 @@ To build or run Minductor from source, see “Run from source” at the bottom.
 Get the mod jar (same jar for every platform):
 
 ```bash
-npx -y @550w-host/minductor-mcp --print-mod-jar
+npx -y @puqing-works/minductor-mcp --print-mod-jar
 ```
 
 > The npm package is not published to the registry yet. Until it is, build from source (see the bottom of this file) to get `minductor-mod.jar` and the binaries.
@@ -54,7 +54,7 @@ Add this to your MCP client configuration (recommended: run via `npx`, no separa
   "mcpServers": {
     "minductor": {
       "command": "npx",
-      "args": ["-y", "@550w-host/minductor-mcp", "--profile", "builder", "--mode", "hybrid"]
+      "args": ["-y", "@puqing-works/minductor-mcp", "--profile", "builder", "--mode", "hybrid"]
     }
   }
 }
@@ -63,7 +63,7 @@ Add this to your MCP client configuration (recommended: run via `npx`, no separa
 Or install it globally:
 
 ```bash
-npm install -g @550w-host/minductor-mcp
+npm install -g @puqing-works/minductor-mcp
 minductor-mcp --profile builder --mode hybrid
 ```
 

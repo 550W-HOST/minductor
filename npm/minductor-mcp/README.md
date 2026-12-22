@@ -1,4 +1,4 @@
-# @550w-host/minductor-mcp
+# @puqing-works/minductor-mcp
 
 MCP server for **Minductor**, the Mindustry agent control plane. This package
 bundles the `minductor-mcp` MCP server plus its sibling `minductord` daemon and
@@ -6,11 +6,11 @@ bundles the `minductor-mcp` MCP server plus its sibling `minductord` daemon and
 
 | Platform | Optional package |
 | --- | --- |
-| Linux x64 | `@550w-host/minductor-mcp-linux-x64` |
-| Linux arm64 | `@550w-host/minductor-mcp-linux-arm64` |
-| macOS x64 | `@550w-host/minductor-mcp-darwin-x64` |
-| macOS arm64 | `@550w-host/minductor-mcp-darwin-arm64` |
-| Windows x64 | `@550w-host/minductor-mcp-win32-x64` |
+| Linux x64 | `@puqing-works/minductor-mcp-linux-x64` |
+| Linux arm64 | `@puqing-works/minductor-mcp-linux-arm64` |
+| macOS x64 | `@puqing-works/minductor-mcp-darwin-x64` |
+| macOS arm64 | `@puqing-works/minductor-mcp-darwin-arm64` |
+| Windows x64 | `@puqing-works/minductor-mcp-win32-x64` |
 
 ## MCP client configuration (stdio)
 
@@ -19,7 +19,7 @@ bundles the `minductor-mcp` MCP server plus its sibling `minductord` daemon and
   "mcpServers": {
     "minductor": {
       "command": "npx",
-      "args": ["-y", "@550w-host/minductor-mcp", "--profile", "builder", "--mode", "hybrid"]
+      "args": ["-y", "@puqing-works/minductor-mcp", "--profile", "builder", "--mode", "hybrid"]
     }
   }
 }
@@ -28,7 +28,7 @@ bundles the `minductor-mcp` MCP server plus its sibling `minductord` daemon and
 Or install globally:
 
 ```bash
-npm install -g @550w-host/minductor-mcp
+npm install -g @puqing-works/minductor-mcp
 minductor-mcp --profile builder --mode hybrid
 ```
 
@@ -52,7 +52,7 @@ healthy daemon is already running. Discovery defaults to
 Print the path of the bundled Mindustry mod jar:
 
 ```bash
-npx -y @550w-host/minductor-mcp --print-mod-jar
+npx -y @puqing-works/minductor-mcp --print-mod-jar
 ```
 
 Copy it into your Mindustry server `mods/` directory (for example

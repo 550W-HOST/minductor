@@ -71,12 +71,12 @@ just clean-dev   # 清理 .minductor/
 
 ## npm 打包与发布
 
-- 主包：`npm/minductor-mcp`（`@550w-host/minductor-mcp`）；平台可选包：`@550w-host/minductor-mcp-{linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64}`，各自包含 `bin/minductor-mcp[.exe]`、`bin/minductord[.exe]` 与 `share/minductor-mod.jar`。
+- 主包：`npm/minductor-mcp`（`@puqing-works/minductor-mcp`）；平台可选包：`@puqing-works/minductor-mcp-{linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64}`，各自包含 `bin/minductor-mcp[.exe]`、`bin/minductord[.exe]` 与 `share/minductor-mod.jar`。
 - **版本规则**：npm 包版本跟随所适配的 Mindustry 版本号（semver 补第三位）：当前适配 Mindustry `v160.8` → npm 版本 `160.8.0`，发布 tag `v160.8.0`；升级 Mindustry 时同步修改 `npm/minductor-mcp/package.json` 的 `version` 与全部 `optionalDependencies`，并更新 CI/release 的 `MINDUSTRY_VERSION`（CI 与 release workflow 会校验包版本前缀与 Mindustry 版本一致）。
 - JS 启动器 `npm/minductor-mcp/bin/minductor-mcp.js` 通过 `createRequire` 解析本平台 optional 包并 `spawn` 原生二进制；支持 `MINDUCTOR_MCP_BIN` 覆盖、`--print-mod-jar` 与 `--print-platform`。
 - 版本同步：主包 `package.json` 的 `version` 必须与所有 `optionalDependencies` 精确版本一致；release workflow 会检查，并校验 `v<ver>` tag 与包版本一致（发版前同时更新两处）。
 - 本地验证：`scripts/npm-pack.sh` 构建 release 二进制并调用 `npm/scripts/make-platform-package.mjs` 生成当前平台包，`npm pack` 产物输出到 `.minductor/artifacts/npm`（默认）；`scripts/npm-smoke.sh` 在 `.minductor/tmp/npm-smoke` 隔离安装两个 tarball 并验证 `--help`、`--print-mod-jar`、`--print-platform`，结束后清理临时目录。
-- 发布：`.github/workflows/release.yml` 在 tag `v*` push 时构建 mod jar + 五平台 release 二进制（linux-arm64 用 `cross`）→ 生成平台包并 `npm pack` 主包 → 用 `NPM_TOKEN` secret 按平台包→主包顺序 `npm publish --access public`，同时创建 GitHub Release 上传 tarball 与 mod jar；`workflow_dispatch` 可手动构建/可选 publish。首次发布前需在 npm 创建/加入 `@550w-host` scope（或改包名）并配置有权发布该 scope 的 token；license 字段尚未声明（待项目 LICENSE 决定后补充，避免无许可发布）。
+- 发布：`.github/workflows/release.yml` 在 tag `v*` push 时构建 mod jar + 五平台 release 二进制（linux-arm64 用 `cross`）→ 生成平台包并 `npm pack` 主包 → 按平台包→主包顺序 `npm publish --access public`（已存在版本自动 skip），同时创建 GitHub Release 上传 tarball 与 mod jar；`workflow_dispatch` 可手动构建/可选 publish。首次发布前需在 npm 创建/加入 `@550w-host` scope（或改包名）并配置有权发布该 scope 的 token（`NPM_TOKEN` secret）；首次发布后运行 `scripts/npm-trust.sh`（或 `just npm-trust`）为 6 个包配置 GitHub Actions trusted publishing（`npm trust github <pkg> --file release.yml --repo 550W-HOST/minductor --allow-publish`），之后可移除 `NPM_TOKEN` secret，由 workflow 的 `id-token: write` + Node 24/npm OIDC 自动完成发布；license 字段尚未声明（待项目 LICENSE 决定后补充，避免无许可发布）。
 
 ## Discovery 与运行时默认值
 

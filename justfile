@@ -55,6 +55,10 @@ install:
 npm-pack:
     ./scripts/npm-pack.sh
 
+# Configure npm trusted publishing (GitHub Actions OIDC) for already-published packages.
+npm-trust:
+    ./scripts/npm-trust.sh
+
 # Install locally packed npm tarballs into an isolated prefix and smoke-test the launcher.
 npm-smoke:
     ./scripts/npm-smoke.sh

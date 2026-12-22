@@ -32,7 +32,7 @@ node "$REPO_DIR/npm/scripts/make-platform-package.mjs" \
   --out-dir "$PLATFORM_DIR"
 
 VERSION="$(node -p "require('$REPO_DIR/npm/minductor-mcp/package.json').version")"
-log "packing @550w-host/minductor-mcp@$VERSION and platform package $HOST"
+log "packing @puqing-works/minductor-mcp@$VERSION and platform package $HOST"
 npm pack "$REPO_DIR/npm/minductor-mcp" --pack-destination "$OUT_DIR" --silent
 npm pack "$PLATFORM_DIR" --pack-destination "$OUT_DIR" --silent
 rm -rf "$PLATFORM_DIR"

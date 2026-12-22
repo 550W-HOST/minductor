@@ -72,7 +72,7 @@ if (args['mod-jar']) {
   console.warn('warning: --mod-jar omitted; --print-mod-jar will be unavailable');
 }
 
-const pkgName = `@550w-host/minductor-mcp-${args.platform}`;
+const pkgName = `@puqing-works/minductor-mcp-${args.platform}`;
 const pkg = {
   name: pkgName,
   version,
