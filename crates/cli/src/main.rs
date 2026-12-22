@@ -747,7 +747,7 @@ async fn run_doctor() -> Result<()> {
 
     let server_jar = std::env::var("MINDUCTOR_SERVER_JAR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| home.join("mindustry/v160.8/server-release.jar"));
+        .unwrap_or_else(|_| home.join("mindustry/v160.9/server-release.jar"));
     let server_ok = pass(
         "server-jar",
         server_jar.is_file(),

@@ -86,7 +86,7 @@ const HOT_TOOLS: &[&str] = &[
 
 const GUIDE: &str = r#"# Minductor usage guide
 
-Minductor controls Mindustry (v160.8; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (65 in the current build).
+Minductor controls Mindustry (v160.9; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (65 in the current build).
 
 ## How to call tools
 

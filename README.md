@@ -19,7 +19,7 @@ With Minductor, you can ask your AI agent to:
 
 ## Requirements
 
-- Mindustry **v160.8** server (headless, Java 17; desktop Mindustry can load the same mod)
+- Mindustry **v160.9** server (headless, Java 17; desktop Mindustry can load the same mod)
 - An MCP-capable AI client
 - Node.js **18+** (recommended for running the MCP server through `npx`; no Rust build needed)
 
@@ -138,7 +138,7 @@ The public game port will then serve both the game protocol and the HTTP control
 
 - Each new TCP connection waits up to about 200 ms while Minductor classifies it as HTTP or game traffic
 - Game connections keep their real client IP (the original socket is handed directly to the game server); UDP is unchanged and native
-- It relies on reflection into Mindustry v160.8 internals and may need maintenance after game updates
+- It relies on reflection into Mindustry v160.9 internals and may need maintenance after game updates
 - Prefer a dedicated control port or an SSH tunnel when possible
 
 ## CLI quick reference
@@ -226,4 +226,4 @@ Development workflow, tests, the complete environment variable reference, single
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — Development workflow, environment variables, tests, packaging
 - [CHANGELOG.md](CHANGELOG.md) — Change history
 
-Current status: 65 tools, headless path verified end-to-end against real Mindustry v160.8; real desktop frame capture has not been tested in a display environment; OAuth and dynamic tokens are not implemented; npm packages are published as `@puqing-works/minductor-mcp@160.8.0` (version tracks Mindustry).
+Current status: 65 tools, headless path verified end-to-end against real Mindustry v160.9; real desktop frame capture has not been tested in a display environment; OAuth and dynamic tokens are not implemented; npm packages are published as `@puqing-works/minductor-mcp@160.9.0` (version tracks Mindustry).

@@ -6,7 +6,7 @@ source "$REPO_DIR/scripts/dev-env.sh"
 RUNTIME="${MINDUCTOR_SERVER_RUNTIME:-$MINDUCTOR_HOME/runtime}"
 JDK_HOME="${MINDUCTOR_JAVA_HOME:-${JAVA_HOME:-$MINDUCTOR_HOME/tools/jdk-17}}"
 JAVA_BIN="$JDK_HOME/bin/java"
-SERVER_JAR="${MINDUCTOR_SERVER_JAR:-$MINDUCTOR_HOME/mindustry/v160.8/server-release.jar}"
+SERVER_JAR="${MINDUCTOR_SERVER_JAR:-$MINDUCTOR_HOME/mindustry/v160.9/server-release.jar}"
 MOD_JAR="${MINDUCTOR_MOD_JAR:-$REPO_DIR/mod/build/minductor-mod.jar}"
 
 MAP="${MINDUCTOR_MAP:-fortress}"

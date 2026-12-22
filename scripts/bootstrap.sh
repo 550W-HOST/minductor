@@ -4,11 +4,11 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MINDUCTOR_HOME="${MINDUCTOR_HOME:-$HOME/.local/share/minductor}"
 JDK_HOME="$MINDUCTOR_HOME/tools/jdk-17"
-SERVER_JAR="$MINDUCTOR_HOME/mindustry/v160.8/server-release.jar"
-SERVER_SHA256="faeaf247a8b622de940181a96cb21cb20692d3c3da4e8ac3f79cb4af5059aa6c"
+SERVER_JAR="$MINDUCTOR_HOME/mindustry/v160.9/server-release.jar"
+SERVER_SHA256="426719062d280a3c5cef02a203ea37d708b829873ea8055877932e10a651839d"
 ADOPTIUM_URL="https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jdk/hotspot/normal/eclipse"
-GH_PROXY_URL="https://gh-proxy.com/https://github.com/Anuken/Mindustry/releases/download/v160.8/server-release.jar"
-DIRECT_URL="https://github.com/Anuken/Mindustry/releases/download/v160.8/server-release.jar"
+GH_PROXY_URL="https://gh-proxy.com/https://github.com/Anuken/Mindustry/releases/download/v160.9/server-release.jar"
+DIRECT_URL="https://github.com/Anuken/Mindustry/releases/download/v160.9/server-release.jar"
 
 log() { printf '[bootstrap] %s\n' "$*"; }
 fail() { printf '[bootstrap] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -42,13 +42,13 @@ verify_server_jar() {
 }
 
 if verify_server_jar; then
-  log "Mindustry server jar v160.8 already present (sha256 ok)"
+  log "Mindustry server jar v160.9 already present (sha256 ok)"
 else
   if [[ -f "$SERVER_JAR" ]]; then
     log "existing server jar has wrong checksum; re-downloading"
     rm -f "$SERVER_JAR"
   else
-    log "Mindustry server jar v160.8 missing; downloading..."
+    log "Mindustry server jar v160.9 missing; downloading..."
   fi
   tmp_jar="$(mktemp "$TMP_DIR/server-release.XXXXXX.jar")"
   trap 'rm -f "$tmp_jar"' EXIT

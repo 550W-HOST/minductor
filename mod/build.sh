@@ -3,7 +3,7 @@ set -euo pipefail
 
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 JDK_HOME="${MINDUCTOR_JAVA_HOME:-${JAVA_HOME:-$HOME/.local/share/minductor/tools/jdk-17}}"
-SERVER_JAR="${MINDUCTOR_SERVER_JAR:-$HOME/.local/share/minductor/mindustry/v160.8/server-release.jar}"
+SERVER_JAR="${MINDUCTOR_SERVER_JAR:-$HOME/.local/share/minductor/mindustry/v160.9/server-release.jar}"
 OUT="$MOD_DIR/build"
 CLASSES="$OUT/classes"
 

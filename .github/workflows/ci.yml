@@ -6,9 +6,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  MINDUSTRY_VERSION: "160.8"
+  MINDUSTRY_VERSION: "160.9"
   MINDUCTOR_TOOLCHAIN_HOME: ${{ github.workspace }}/.ci-toolchain
-  SERVER_JAR_SHA256: faeaf247a8b622de940181a96cb21cb20692d3c3da4e8ac3f79cb4af5059aa6c
+  SERVER_JAR_SHA256: 426719062d280a3c5cef02a203ea37d708b829873ea8055877932e10a651839d
 
 jobs:
   ci:
@@ -30,17 +30,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Download Mindustry v160.8 server jar
+      - name: Download Mindustry v160.9 server jar
         run: |
           set -euo pipefail
-          mkdir -p "$MINDUCTOR_TOOLCHAIN_HOME/mindustry/v160.8"
-          jar="$MINDUCTOR_TOOLCHAIN_HOME/mindustry/v160.8/server-release.jar"
+          mkdir -p "$MINDUCTOR_TOOLCHAIN_HOME/mindustry/v160.9"
+          jar="$MINDUCTOR_TOOLCHAIN_HOME/mindustry/v160.9/server-release.jar"
           curl -fL --retry 3 --connect-timeout 20 \
             -o "$jar" \
-            "https://github.com/Anuken/Mindustry/releases/download/v160.8/server-release.jar" \
+            "https://github.com/Anuken/Mindustry/releases/download/v160.9/server-release.jar" \
             || curl -fL --retry 3 --connect-timeout 20 \
               -o "$jar" \
-              "https://gh-proxy.com/https://github.com/Anuken/Mindustry/releases/download/v160.8/server-release.jar"
+              "https://gh-proxy.com/https://github.com/Anuken/Mindustry/releases/download/v160.9/server-release.jar"
           echo "$SERVER_JAR_SHA256  $jar" | sha256sum -c -
 
       - name: Format check

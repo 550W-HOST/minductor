@@ -18,7 +18,7 @@ elif [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]]; then
 else
   JDK_HOME="$TOOLCHAIN_HOME/tools/jdk-17"
 fi
-SERVER_JAR="${MINDUCTOR_SERVER_JAR:-$TOOLCHAIN_HOME/mindustry/v160.8/server-release.jar}"
+SERVER_JAR="${MINDUCTOR_SERVER_JAR:-$TOOLCHAIN_HOME/mindustry/v160.9/server-release.jar}"
 if [[ ! -x "$JDK_HOME/bin/java" || ! -x "$JDK_HOME/bin/javac" || ! -f "$SERVER_JAR" ]]; then
   echo "[integration] toolchain missing (JDK=$JDK_HOME server=$SERVER_JAR); run scripts/bootstrap.sh first" >&2
   exit 1
