@@ -6,6 +6,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  MINDUSTRY_VERSION: "160.8"
   MINDUCTOR_TOOLCHAIN_HOME: ${{ github.workspace }}/.ci-toolchain
   SERVER_JAR_SHA256: faeaf247a8b622de940181a96cb21cb20692d3c3da4e8ac3f79cb4af5059aa6c
 
@@ -57,7 +58,7 @@ jobs:
         run: |
           node --check npm/minductor-mcp/bin/minductor-mcp.js
           node --check npm/scripts/make-platform-package.mjs
-          node -e "const p=require('./npm/minductor-mcp/package.json'); for (const [k,v] of Object.entries(p.optionalDependencies)) { if (v !== p.version) throw new Error('optionalDependency ' + k + '@' + v + ' does not match ' + p.version); }"
+          node -e "const p=require('./npm/minductor-mcp/package.json'); if (!p.version.startsWith(process.env.MINDUSTRY_VERSION + '.')) throw new Error('npm package version ' + p.version + ' must track Mindustry ' + process.env.MINDUSTRY_VERSION + ' (expected prefix ' + process.env.MINDUSTRY_VERSION + '.)'); for (const [k,v] of Object.entries(p.optionalDependencies)) { if (v !== p.version) throw new Error('optionalDependency ' + k + '@' + v + ' does not match ' + p.version); }"
           mkdir -p .minductor/tmp
           npm pack ./npm/minductor-mcp --pack-destination .minductor/tmp --silent
 

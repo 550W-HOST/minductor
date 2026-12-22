@@ -17,6 +17,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  MINDUSTRY_VERSION: "160.8"
   MINDUCTOR_TOOLCHAIN_HOME: ${{ github.workspace }}/.ci-toolchain
   SERVER_JAR_SHA256: faeaf247a8b622de940181a96cb21cb20692d3c3da4e8ac3f79cb4af5059aa6c
 
@@ -153,7 +154,7 @@ jobs:
       - name: Build and pack npm packages
         run: |
           set -euo pipefail
-          node -e "const p=require('./npm/minductor-mcp/package.json'); for (const [k,v] of Object.entries(p.optionalDependencies)) { if (v !== p.version) { throw new Error('optionalDependency ' + k + '@' + v + ' does not match package version ' + p.version); } }"
+          node -e "const p=require('./npm/minductor-mcp/package.json'); if (!p.version.startsWith(process.env.MINDUSTRY_VERSION + '.')) throw new Error('npm package version ' + p.version + ' must track Mindustry ' + process.env.MINDUSTRY_VERSION + ' (expected prefix ' + process.env.MINDUSTRY_VERSION + '.)'); for (const [k,v] of Object.entries(p.optionalDependencies)) { if (v !== p.version) { throw new Error('optionalDependency ' + k + '@' + v + ' does not match package version ' + p.version); } }"
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             tag_version="${GITHUB_REF_NAME#v}"
             pkg_version="$(node -p "require('./npm/minductor-mcp/package.json').version")"
