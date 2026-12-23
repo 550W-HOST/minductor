@@ -77,6 +77,7 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 | `GET /v1/logic/memories/{id}` | 读取 memory cell/bank：capacity、numbers[]、objects[] |
 | `POST /v1/logic/memories/{id}/write` | `{index, value}`：写入有限数值并清空对应 object 槽位 |
 | `POST /v1/schematics/info` | `{base64, includeTiles?}`：解码 `.msch`，返回名称/尺寸/需求/标签/可选 tile 列表 |
+| `POST /v1/schematics/create` | `{w,h,blocks,name?,description?}` 使用局部坐标生成 base64 蓝图，不修改地图。边长 1–128 格，最多 128 种建筑 |
 | `POST /v1/schematics/export` | `{x,y,w,h,name?,description?}`：导出区域建筑为 base64 schematic |
 | `GET /v1/tech?query=&limit=&offset=` | 科技树节点查询（content/需求/目标/children/parent/planet/unlocked） |
 | `GET /v1/waves` | 波次状态与 `Rules.spawns` 的 SpawnGroup 列表 |
@@ -98,6 +99,7 @@ Base URL：`http://{host}:{httpPort}`。错误响应：`{"error":{"code","messag
 - `stop`：停止控制器、清除 mining/攻击/跟随、取消运行中的 move_to/follow/attack/mine。
 - `mine {x, y, untilAmount?, timeoutTicks?}`：整数 tile 坐标，校验可采掘/范围。
 - `build {block, x, y, rotation?, config?, timeoutTicks?}`：校验合法放置、范围、可建造、资源/解锁；创建 BuildPlan。
+- `build_batch {blocks,timeoutTicks?}` 使用世界坐标。每项为 `{block,x,y,rotation?,config?,count?,dx?,dy?}`，从锚点起按步长重复，展开后整批最多 256 个建筑。先检查占地、队列冲突、放置条件、距离、解锁状态和合计材料，全部通过后才入队。返回一个 opId。超时默认为 2400 tick，设为 0 可关闭。取消、超时或丢单会移除本次任务剩余的计划，已施工部分保留。
 - `deconstruct {x, y, timeoutTicks?}`：校验可拆除，定位建筑 origin。
 - `attack {unitId?|buildingId?|x,y, timeoutTicks?}`：拒绝攻击己方单位/建筑；目标被摧毁时 op done，位置攻击在 timeout 后 done，其他超时 failed（`timeout`）。
 - `follow {unitId, distance?, timeoutTicks?}`：跟随目标直到取消/目标消失（`target_gone`）或超时；0 表示无超时。
@@ -249,6 +251,7 @@ allowed(tool) = profile_allows(category)
 | `content.tech_tree` | content | read | `{query?,limit?,offset?}` |
 | `action.move_to` | action | write | `{x,y,tolerance?,timeoutTicks?}` |
 | `action.build` | action | write | `{block,x,y,rotation?,config?,timeoutTicks?}` |
+| `action.build_batch` | action | write | `{blocks,timeoutTicks?}` |
 | `action.deconstruct` | action | write | `{x,y,timeoutTicks?}` |
 | `action.mine` | action | write | `{x,y,untilAmount?,timeoutTicks?}` |
 | `action.stop` | action | write | 停止助手 |
@@ -283,6 +286,7 @@ allowed(tool) = profile_allows(category)
 | `logic.read_memory` | logic | read | `{id}` → capacity/numbers/objects |
 | `logic.write_memory` | logic | write | `{id,index,value}` |
 | `schematic.info` | schematic | read | `{base64,includeTiles?}` |
+| `schematic.create` | schematic | read | `{w,h,blocks,name?,description?}` |
 | `schematic.export` | schematic | read | `{x,y,w,h,name?,description?}` |
 | `schematic.rotate` | schematic | read | `{base64, rotation 0..3}` → 旋转后 base64 + info/tiles |
 | `schematic.diff` | schematic | read | `{a, b}` → added/missing/changed(block/rotation/config)+dimensions/counts |
