@@ -4,7 +4,8 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 
 ## [Unreleased]
 
-### Added
+### Fixed
+- **Vanilla client crash joining modded server**: the assistant previously spawned a custom hidden `minductor-alpha` unit type (`PayloadUnit` entity); unmodded vanilla clients (crash report `Mods: none (vanilla)`) received the unknown unit type id as null and crashed in `PayloadUnit.clipSize` during `EntityGroup.draw`. The assistant now uses the vanilla `mega` unit type (native `PayloadUnit`, payload capacity 256, pickupUnits=true, allowedInPayloads=true), which vanilla clients already know and can render; legacy `minductor-alpha` is only registered for old-save type-id compatibility and stale legacy assistant units are removed on world load. E2E asserts assistant type is `mega`; full 30-check integration + mount smoke pass.
 - **Mindustry v160.9 support / npm 160.9.0**: updated server jar to Mindustry `v160.9` (sha256 `426719062d280a3c5cef02a203ea37d708b829873ea8055877932e10a651839d`), bootstrap/scripts/CI/release configs, CLI doctor fallback, MCP guide and npm package version (`160.9.0`, optionalDependencies synced); full integration re-verified against v160.9.
 - **npm release 160.8.0**: published `@puqing-works/minductor-mcp@160.8.0` and platform packages `linux-x64`/`linux-arm64`/`darwin-x64`/`darwin-arm64`/`win32-x64`; GitHub Release `v160.8.0` with mod jar and tarballs. macOS targets built on Linux via `cargo-zigbuild` (Zig 0.17.1), avoiding unavailable macOS arm64 runners; `scripts/npm-trust.sh` added for configuring trusted publishing.
 - **npm versioning**: npm package version now tracks the supported Mindustry release (`v160.8` → `160.8.0`, tag `v160.8.0`); CI/release workflows validate that the package version prefix matches `MINDUSTRY_VERSION=160.8`.

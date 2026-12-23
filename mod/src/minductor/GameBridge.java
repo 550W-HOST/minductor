@@ -192,14 +192,18 @@ public final class GameBridge {
     // Mod lifecycle
     // ------------------------------------------------------------------
 
-    private static boolean loadContentPhase = false;
+    private UnitType legacyAgentType;
 
-    private UnitType createAgentType(boolean register) {
+    /**
+     * Registers the old custom "minductor-alpha" unit type only so saves created by older
+     * mod versions still resolve their unit type IDs on load. The live assistant now uses the
+     * vanilla Mega unit type so unmodded Mindustry clients can render it without crashing on
+     * unknown custom unit content.
+     */
+    private UnitType registerLegacyAgentType() {
+        if (legacyAgentType != null) return legacyAgentType;
         UnitType base = Vars.content.unit("alpha");
-        if (base == null) {
-            Log.warn("[minductor] base unit 'alpha' not found yet; will retry assistant type creation in init()");
-            return null;
-        }
+        if (base == null) return null;
         try {
             UnitType type = new UnitType("minductor-alpha");
             for (Field field : UnitType.class.getFields()) {
@@ -217,49 +221,42 @@ public final class GameBridge {
             type.useUnitCap = false;
             type.alwaysUnlocked = true;
             type.hidden = true;
-            // Use PayloadUnit so the assistant can use native payload mechanics.
             type.constructor = mindustry.gen.PayloadUnit::create;
             type.payloadCapacity = 1024f;
             type.pickupUnits = true;
             type.allowedInPayloads = true;
-            if (register) {
-                try {
-                    Vars.content.handleContent(type);
-                } catch (Throwable error) {
-                    Log.warn("[minductor] handleContent(agent type) failed: " + error.getMessage());
-                }
-            }
-            if (type.id < 0) {
-                // Unregistered fallback: keep a stable non-conflicting runtime id.
-                type.id = base.id;
-            }
+            if (type.id < 0) type.id = base.id;
             type.localizedName = "Minductor Agent";
-            assistantType = type;
-            Log.info("[minductor] created assistant unit type: " + type.name
-                    + " payloadCapacity=" + type.payloadCapacity + " id=" + type.id);
+            legacyAgentType = type;
+            Log.info("[minductor] registered legacy assistant type: " + type.name + " id=" + type.id);
             return type;
         } catch (Throwable error) {
-            Log.err("[minductor] failed to create assistant unit type", error);
+            Log.err("[minductor] failed to register legacy assistant type", error);
             return null;
         }
     }
 
-    /** Called from Mod#loadContent before content is finalized. */
+    /** Called from Mod#loadContent before content is finalized (hidden mods skip this). */
     public void loadContent() {
-        loadContentPhase = true;
-        createAgentType(true);
-        loadContentPhase = false;
+        registerLegacyAgentType();
     }
 
+    /** The assistant uses the vanilla Mega (PayloadUnit) so vanilla clients can render it. */
     private UnitType ensureAgentType() {
-        UnitType type = assistantType;
-        if (type != null && type.payloadCapacity > 0f) return type;
-        return createAgentType(true);
+        UnitType mega = Vars.content.unit("mega");
+        if (mega != null && mega.payloadCapacity > 0f) {
+            assistantType = mega;
+            return mega;
+        }
+        UnitType alpha = Vars.content.unit("alpha");
+        assistantType = alpha;
+        return alpha;
     }
 
     /** Called from Mod#init after content is initialized. */
     public void init() {
-        if (assistantType == null) ensureAgentType();
+        registerLegacyAgentType();
+        ensureAgentType();
         Events.run(EventType.Trigger.update, this::update);
         Events.on(EventType.WorldLoadEvent.class, event -> {
             resetWorld();
@@ -391,7 +388,25 @@ public final class GameBridge {
         }
     }
 
+    private void removeLegacyAssistantUnits() {
+        UnitType legacy = legacyAgentType;
+        if (legacy == null) legacy = Vars.content.unit("minductor-alpha");
+        if (legacy == null) return;
+        Seq<Unit> stale = new Seq<>();
+        for (Unit unit : Groups.unit) {
+            if (unit != null && unit.type == legacy) stale.add(unit);
+        }
+        for (Unit unit : stale) {
+            try {
+                if (unit.isValid()) unit.remove();
+            } catch (Throwable error) {
+                Log.warn("[minductor] failed to remove legacy assistant unit: " + error.getMessage());
+            }
+        }
+    }
+
     private void resetWorld() {
+        removeLegacyAssistantUnits();
         assistant = null;
         controller = null;
         possessing = false;

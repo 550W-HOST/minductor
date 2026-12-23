@@ -787,6 +787,8 @@ def main():
     asst_now = st_now.get("assistant") or {}
     if not asst_now.get("canCarryPayload") or float(asst_now.get("payloadCapacity", 0)) <= 0:
         fail(f"assistant lacks payload capability: {asst_now}")
+    if asst_now.get("type") != "mega":
+        fail(f"assistant must use vanilla mega type for vanilla-client compatibility, got: {asst_now.get('type')}")
     ax0, ay0 = float(asst_now.get("x", cx)), float(asst_now.get("y", cy))
     payload_drop = None
     for c in candidates:
