@@ -5,6 +5,7 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 ## [Unreleased]
 
 ### Added
+- **npm release 160.9.3**: bundles upstream `action.build_batch` / `schematic.create` (67 tools, 32-check e2e) together with the assistant spawn-storm fix; published `@puqing-works/minductor-mcp@160.9.3` and all platform packages.
 - `action.build_batch` queues up to 256 blocks from one layout with a single operation ID. `schematic.create` encodes the same layout format as a base64 blueprint without construction. Both support repeated rows with `count`, `dx` and `dy`.
 
 ### Changed

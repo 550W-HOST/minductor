@@ -257,4 +257,4 @@ Development workflow, tests, the complete environment variable reference, single
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — Development workflow, environment variables, tests, packaging
 - [CHANGELOG.md](CHANGELOG.md) — Change history
 
-Current status: 67 tools, headless path verified end-to-end against real Mindustry v160.9; real desktop frame capture has not been tested in a display environment; OAuth and dynamic tokens are not implemented; npm packages are published as `@puqing-works/minductor-mcp@160.9.2` (version tracks Mindustry).
+Current status: 67 tools, headless path verified end-to-end against real Mindustry v160.9; real desktop frame capture has not been tested in a display environment; OAuth and dynamic tokens are not implemented; npm packages are published as `@puqing-works/minductor-mcp@160.9.3` (version tracks Mindustry).

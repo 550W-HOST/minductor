@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
+  "mcpServers": {
+    "minductor": {
+      "type": "stdio",
+      "command": "/data/workspace/ljm/dev/minductor/target/release/minductor-mcp",
+      "args": ["--profile", "full", "--mode", "hybrid"],
+      "cwd": "/data/workspace/ljm/dev/minductor",
+      "env": {
+        "MINDUCTOR_DISCOVERY": "/data/workspace/ljm/dev/minductor/.minductor/mcp/bridge.json",
+        "MINDUCTOR_DAEMON_DISCOVERY": "/data/workspace/ljm/dev/minductor/.minductor/mcp/daemon.json",
+        "MINDUCTOR_DAEMON_LOG": "/data/workspace/ljm/dev/minductor/.minductor/mcp/daemon.log",
+        "MINDUCTOR_DAEMON_PORT": "47638"
+      }
+    }
+  }
+}
