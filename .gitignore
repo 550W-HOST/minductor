@@ -6,3 +6,5 @@ mod/build/
 .DS_Store
 .env
 refs/
+
+.omp/
