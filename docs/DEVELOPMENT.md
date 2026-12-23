@@ -72,7 +72,7 @@ just clean-dev   # 清理 .minductor/
 ## npm 打包与发布
 
 - 主包：`npm/minductor-mcp`（`@puqing-works/minductor-mcp`）；平台可选包：`@puqing-works/minductor-mcp-{linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64}`，各自包含 `bin/minductor-mcp[.exe]`、`bin/minductord[.exe]` 与 `share/minductor-mod.jar`。
-- **版本规则**：npm 包版本跟随所适配的 Mindustry 版本号（semver 补第三位）：当前适配 Mindustry `v160.9` → npm 版本 `160.9.1`，发布 tag `v160.9.1`；升级 Mindustry 时同步修改 `npm/minductor-mcp/package.json` 的 `version` 与全部 `optionalDependencies`，并更新 CI/release 的 `MINDUSTRY_VERSION`（CI 与 release workflow 会校验包版本前缀与 Mindustry 版本一致）。
+- **版本规则**：npm 包版本跟随所适配的 Mindustry 版本号（semver 补第三位）：当前适配 Mindustry `v160.9` → npm 版本 `160.9.2`，发布 tag `v160.9.2`；升级 Mindustry 时同步修改 `npm/minductor-mcp/package.json` 的 `version` 与全部 `optionalDependencies`，并更新 CI/release 的 `MINDUSTRY_VERSION`（CI 与 release workflow 会校验包版本前缀与 Mindustry 版本一致）。
 - JS 启动器 `npm/minductor-mcp/bin/minductor-mcp.js` 通过 `createRequire` 解析本平台 optional 包并 `spawn` 原生二进制；支持 `MINDUCTOR_MCP_BIN` 覆盖、`--print-mod-jar` 与 `--print-platform`。
 - 版本同步：主包 `package.json` 的 `version` 必须与所有 `optionalDependencies` 精确版本一致；release workflow 会检查，并校验 `v<ver>` tag 与包版本一致（发版前同时更新两处）。
 - 本地验证：`scripts/npm-pack.sh` 构建 release 二进制并调用 `npm/scripts/make-platform-package.mjs` 生成当前平台包，`npm pack` 产物输出到 `.minductor/artifacts/npm`（默认）；`scripts/npm-smoke.sh` 在 `.minductor/tmp/npm-smoke` 隔离安装两个 tarball 并验证 `--help`、`--print-mod-jar`、`--print-platform`，结束后清理临时目录。

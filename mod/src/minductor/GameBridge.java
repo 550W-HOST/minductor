@@ -110,6 +110,9 @@ public final class GameBridge {
     private UnitType assistantType;
     private Unit assistant;
     private AssistantController controller;
+    private long assistantSpawnTick = -1;
+    private int assistantSpawnFailures = 0;
+    private long assistantRetryAtTick = -1;
 
     // Possession bookkeeping: assistant points at the possessed unit while
     // possessing is true; the original assistant body/controller are parked.
@@ -441,16 +444,42 @@ public final class GameBridge {
                     "repair", "schematic_place"}, "assistant_lost", "Possessed unit was lost");
             if (restoreHomeAssistant()) return;
         }
-        if (assistant != null && !assistant.dead && assistant.isValid()) return;
-        if (assistant != null && assistant.dead) assistant = null;
+        long nowTick = (long) Vars.state.tick;
+        boolean invalid = assistant != null && (assistant.dead || !assistant.isValid());
+        if (assistant != null && !invalid) return;
+        if (invalid) {
+            if (assistantSpawnTick >= 0 && nowTick - assistantSpawnTick <= 40) {
+                recordAssistantSpawnFailure(nowTick, "assistant disappeared right after spawn");
+            }
+            assistant = null;
+            controller = null;
+        }
+        if (assistantRetryAtTick > nowTick) return;
         Team team = Vars.state.rules.defaultTeam;
         if (team == null) team = Team.sharded;
         CoreBuild core = team.core();
         if (core == null) return;
         try {
-            spawnAssistantAt(core);
+            Unit spawned = spawnAssistantAt(core);
+            if (spawned == null || spawned.dead || !spawned.isValid()) {
+                recordAssistantSpawnFailure(nowTick, "assistant spawn was rejected");
+            } else {
+                assistantSpawnFailures = 0;
+                assistantRetryAtTick = -1;
+                assistantSpawnTick = nowTick;
+            }
         } catch (Throwable error) {
-            Log.err("[minductor] failed to spawn assistant", error);
+            recordAssistantSpawnFailure(nowTick, "spawn exception: " + error.getMessage());
+        }
+    }
+
+    private void recordAssistantSpawnFailure(long nowTick, String reason) {
+        assistantSpawnFailures++;
+        long delay = Math.min(1200L, 40L << Math.min(5, assistantSpawnFailures - 1));
+        assistantRetryAtTick = nowTick + delay;
+        if (assistantSpawnFailures <= 3 || assistantSpawnFailures % 25 == 0) {
+            Log.warn("[minductor] " + reason + " (failures=" + assistantSpawnFailures
+                    + "); retry in " + delay + " ticks");
         }
     }
 
@@ -473,13 +502,21 @@ public final class GameBridge {
         unit.controller(next);
         boolean oldIgnoreCap = team.ignoreUnitCap;
         team.ignoreUnitCap = true;
+        // Skip PayloadUnit.add()'s unit-cap death check regardless of map unitCap rules,
+        // then restore spawnedByCore=false so PayloadUnit.update() does not auto-despawn it.
+        unit.spawnedByCore(true);
         try {
             unit.add();
         } finally {
+            unit.spawnedByCore(false);
             team.ignoreUnitCap = oldIgnoreCap;
+        }
+        if (unit.dead || !unit.isValid()) {
+            return null;
         }
         assistant = unit;
         controller = next;
+        assistantSpawnTick = (long) Vars.state.tick;
         Log.info("[minductor] assistant spawned: id=" + unit.id + " type=" + type.name
                 + " team=" + team.name + " at=" + tile(unit.x) + "," + tile(unit.y));
         addEvent("assistant.spawn", Jval.newObject()
