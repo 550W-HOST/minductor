@@ -11,7 +11,7 @@ With Minductor, you can ask your AI agent to:
 - Manage factory plans (UnitFactory / UnitAssembler) and Payloads (pick up / drop units or buildings)
 - Command friendly units to attack, follow or change stance
 - Read and write mlog processors and memory cells/banks, and manage processor links
-- Parse, export, rotate, diff and place `.msch` schematics
+- Create, parse, export, rotate, diff and place `.msch` schematics
 - Render the map as PNG / SVG / ASCII and subscribe to game events
 - Watch and debug everything from a terminal TUI
 
@@ -111,6 +111,37 @@ MCP also exposes context resources the agent can read directly:
 | `minductor://state` | Live game state snapshot |
 | `minductor://events` | Recent game events |
 
+## Build a layout in one call
+
+With the mod and MCP tools built from this revision, use `action.build_batch` to queue a layout within the assistant's build range. For example, these arguments queue eight conveyors followed by a sorter in one operation.
+
+```json
+{
+  "blocks": [
+    {"block": "conveyor", "x": 100, "y": 70, "count": 8, "dx": 1},
+    {"block": "sorter", "x": 108, "y": 70, "config": "lead"}
+  ]
+}
+```
+
+Coordinates are world tile anchors. Each entry can specify `rotation` (0–3), a scalar `config`, and a run of `count` copies spaced by `dx` and `dy` tiles. The defaults are one copy, zero rotation and zero spacing. Runs expand to at most 256 blocks across the entire request.
+
+The mod checks footprints, existing queue conflicts, placement, range, campaign unlocks and total material cost before adding any plans. It returns one `opId`. Track that ID with `action.get` or `events.watch`, then check the area and building configurations. Construction uses the normal game queue. Preflight does not reserve materials or guarantee completion. Cancellation, failure and timeout remove pending plans owned by the operation and leave existing work in place. The default timeout is 2400 ticks, with `timeoutTicks: 0` disabling it.
+
+To design a blueprint without touching the map, call `schematic.create` with local tile anchors and the layout dimensions.
+
+```json
+{
+  "name": "Lead line", "w": 9, "h": 1,
+  "blocks": [
+    {"block": "conveyor", "x": 0, "y": 0, "count": 8, "dx": 1},
+    {"block": "sorter", "x": 8, "y": 0, "config": "lead"}
+  ]
+}
+```
+
+The result includes metadata and a base64 `.msch` for `schematic.info` or `schematic.place`. Dimensions are 1–128 tiles per axis, with up to 128 distinct block types. Creation checks layout geometry without checking live terrain, resources or unlocks. It does not write a file.
+
 ## Remote servers
 
 For a remote game server, keep the mod on its default loopback binding (`127.0.0.1:47600`) and connect through an SSH tunnel:
@@ -181,11 +212,11 @@ minductor down                        # stop the daemon
 | Factories & payloads | Set/clear factory plans, pick up/drop units or buildings, batch area repair/deconstruct |
 | Military | Attack, follow, command units, change stance |
 | Logic | Read/write/validate mlog, processor links, memory cells/banks |
-| Schematics | Parse, export, rotate, diff and place `.msch` files |
+| Schematics | Create, parse, export, rotate, diff and place `.msch` files |
 | View | Render PNG / SVG / ASCII maps; desktop frame capture (headless returns 501) |
 | Events | Poll or stream operation and game events |
 
-Use `api_search` in your AI client or `minductor api search --help` to explore the full tool list (65 tools).
+Use `api_search` in your AI client or `minductor api search --help` to explore the full tool list (67 tools).
 
 ## FAQ
 
@@ -226,4 +257,4 @@ Development workflow, tests, the complete environment variable reference, single
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — Development workflow, environment variables, tests, packaging
 - [CHANGELOG.md](CHANGELOG.md) — Change history
 
-Current status: 65 tools, headless path verified end-to-end against real Mindustry v160.9; real desktop frame capture has not been tested in a display environment; OAuth and dynamic tokens are not implemented; npm packages are published as `@puqing-works/minductor-mcp@160.9.2` (version tracks Mindustry).
+Current status: 67 tools, headless path verified end-to-end against real Mindustry v160.9; real desktop frame capture has not been tested in a display environment; OAuth and dynamic tokens are not implemented; npm packages are published as `@puqing-works/minductor-mcp@160.9.2` (version tracks Mindustry).

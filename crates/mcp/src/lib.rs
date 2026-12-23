@@ -80,13 +80,15 @@ const HOT_TOOLS: &[&str] = &[
     "action.get",
     "action.move_to",
     "action.build",
+    "action.build_batch",
+    "schematic.create",
     "events.watch",
     "view.render_map",
 ];
 
 const GUIDE: &str = r#"# Minductor usage guide
 
-Minductor controls Mindustry (v160.9; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 50+ tools (65 in the current build).
+Minductor controls Mindustry (v160.9; headless dedicated server is the primary verified target, the same mod also compiles for desktop) through a Java mod bridge, a Rust daemon and this MCP server. The daemon exposes 67 tools.
 
 ## How to call tools
 
@@ -103,7 +105,8 @@ The canonical tool name is `<category>.<action>` (for example `world.query_area`
 
 - All coordinates are in **tiles** (1 tile = 8 world pixels). Tile queries use integer tile coordinates; units and `move_to` use float tile coordinates. The world size comes from `game.get_state` (`map.width` x `map.height`).
 - The agent controls an **assistant unit** spawned at the team core. `assistant` actions move/mine/build/attack/follow it.
-- Write actions are **asynchronous operations**: `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.attack`, `action.follow`, `action.schematic_place`, etc. return `{opId, kind, status, progress, data}`. Poll with `action.get` (`{"opId": "op-1"}`) or watch `op.*` events; cancel with `action.cancel`.
+- Write actions are **asynchronous operations**: `action.move_to`, `action.build`, `action.deconstruct`, `action.mine`, `action.attack`, `action.follow`, `schematic.place`, etc. return `{opId, kind, status, progress, data}`. Poll with `action.get` (`{"opId": "op-1"}`) or watch `op.*` events; cancel with `action.cancel`.
+- Prefer `action.build_batch` over per-tile calls: `{"blocks":[{"block":"conveyor","x":112,"y":73,"count":4,"dx":1}]}` queues four in-range blocks with one opId. Up to 256 blocks after expansion. Check the final area, including configs. Use `schematic.create` with the same blocks in local coordinates and `w`, `h` for a base64 blueprint without building.
 - Typical loop: `game.get_state` -> `world.query_area` around the assistant/core -> choose an action -> poll `action.get` until `done`/`failed` -> verify with `world.get_tile` / `game.get_state` or `view.render_map`.
 - `action.get` / `action.cancel` accept `opId` or `op_id`.
 - Possession: `action.possess` switches control to a same-team `playerControllable` unit (`rules.possessionAllowed` must be true); `action.release` restores the target's original controller and the parked assistant body (or respawns at a core).

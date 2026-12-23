@@ -254,6 +254,11 @@ public final class BridgeServer {
             exchange.sendJson(200, bridge.logicProcessorJson(parseId(rest, "processor")));
             return;
         }
+        if (path.equals("/v1/schematics/create")) {
+            requireMethod(method, "POST");
+            exchange.sendJson(200, bridge.schematicCreate(parseBody(request)));
+            return;
+        }
         if (path.equals("/v1/schematics/rotate")) {
             requireMethod(method, "POST");
             Jval body = parseBody(request);

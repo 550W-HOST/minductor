@@ -207,6 +207,8 @@ def main():
     admin = tool_names("profile=admin")
     if "action.build" not in builder or "military.attack" in builder:
         fail("builder profile boundary incorrect")
+    if not {"action.build_batch", "schematic.create"} <= builder:
+        fail("builder profile missing layout tools")
     if "military.attack" not in commander or "military.attack" not in full:
         fail("commander/full profile missing military tools")
     if "schematic.info" not in builder or "schematic.place" not in builder:
@@ -879,11 +881,54 @@ def main():
     # 10h. batch deconstruct_area
     ba = payload_drop
     ba2 = (payload_drop[0] + 1, payload_drop[1])
+    belt = {"block": "conveyor", "x": 0, "y": 0, "count": 2, "dx": 1, "rotation": 1}
+    layout = {"w": 3, "h": 1, "name": "new-layout", "blocks": [
+        belt, {"block": "sorter", "x": 2, "y": 0, "config": "lead"},
+    ]}
+    encoded = ok_tool("schematic.create", layout)["data"]
+    decoded = ok_tool("schematic.info", {"base64": encoded["base64"], "includeTiles": True})["data"]
+    if (decoded["name"] != layout["name"] or decoded["tileCount"] != 3
+            or decoded["tiles"][1]["x"] != 1 or decoded["tiles"][1]["rotation"] != 1
+            or decoded["tiles"][2].get("config") != "lead"):
+        fail(f"generated schematic roundtrip failed: {decoded}")
+    for entries, code in [
+        ([{"block": "silicon-smelter", "x": 0, "y": 0}, dict(belt, count=1, x=1)], "overlap"),
+        ([dict(belt, dx=-1)], "out_of_bounds"),
+        ([dict(belt, count=257)], "bad_request"),
+        ([dict(belt, x=0.5)], "bad_request"),
+    ]:
+        st, err = tool("schematic.create", {"w": 3, "h": 2, "blocks": entries}, expect_ok=False)
+        if st < 400 or err.get("error", {}).get("code") != code:
+            fail(f"layout validation expected {code}: {st} {err}")
+    ok("schematic.create (runs, config roundtrip, footprint and bounds checks)")
+
+    row = dict(belt, x=ba[0], y=ba[1])
+    st, err = tool("action.build_batch", {"blocks": [row, {"block": "conveyor", "x": cx, "y": cy}]}, expect_ok=False)
+    if st != 422 or err.get("error", {}).get("code") != "invalid_placement":
+        fail(f"invalid batch should fail before enqueue: {st} {err}")
     for bx, by in (ba, ba2):
-        op = ok_tool("action.build", {"block": "conveyor", "x": bx, "y": by, "rotation": 0, "timeoutTicks": 600})["data"]
-        br = poll_op(op, timeout=8.0)
-        if br.get("status") != "done":
-            fail(f"build conveyor for deconstruct_area failed at {(bx,by)}: {br}")
+        if ok_tool("world.get_tile", {"x": bx, "y": by})["data"]["block"] != "air":
+            fail("invalid batch changed the world")
+    # Freeze the build queue to check conflict detection and cancellation deterministically.
+    ok_tool("game.pause")
+    try:
+        pending = ok_tool("action.build_batch", {"blocks": [row]})["data"]
+        st, err = tool("action.build_batch", {"blocks": [row]}, expect_ok=False)
+        if st != 409 or err.get("error", {}).get("code") != "queue_conflict":
+            fail(f"overlapping queued plans should fail: {st} {err}")
+        cancelled = ok_tool("action.cancel", {"opId": pending["opId"]})["data"]
+        if cancelled["status"] != "cancelled":
+            fail(f"batch cancellation failed: {cancelled}")
+        op = ok_tool("action.build_batch", {"blocks": [row], "timeoutTicks": 600})["data"]
+    finally:
+        ok_tool("game.resume")
+    br = poll_op(op, timeout=8.0)
+    if br.get("status") != "done" or br["data"].get("tileCount") != 2:
+        fail(f"batch build failed: {br}")
+    for bx, by in (ba, ba2):
+        if ok_tool("world.get_tile", {"x": bx, "y": by})["data"]["block"] != "conveyor":
+            fail("missing batch conveyor")
+    ok("action.build_batch (preflight rejection, single op and world verification)")
     st, da = tool("action.deconstruct_area", {"x": ba[0], "y": ba[1], "w": 2, "h": 1, "allowPartial": False, "timeoutTicks": 900})
     if st != 200:
         fail(f"action.deconstruct_area failed: {st} {da}")
@@ -1109,7 +1154,7 @@ def main():
     if responses.get(1, {}).get("result", {}).get("serverInfo", {}).get("name") != "minductor":
         fail(f"MCP initialize bad: {responses.get(1)}")
     tool_names_mcp = {t["name"] for t in responses.get(2, {}).get("result", {}).get("tools", [])}
-    if not {"api_search", "api_describe", "api_invoke", "game_get_state"} <= tool_names_mcp:
+    if not {"api_search", "api_describe", "api_invoke", "game_get_state", "action_build_batch", "schematic_create"} <= tool_names_mcp:
         fail(f"MCP tools/list missing core tools: {sorted(tool_names_mcp)}")
     text3 = json.dumps(responses.get(3))
     if "logic.validate_mlog" not in text3:
@@ -1416,6 +1461,9 @@ def main():
         st, _, ro = sec_http("POST", "/v1/tools/call", {"name": "action.stop", "args": {}})
         if st != 403 or ro.get("error", {}).get("code") != "read_only":
             fail(f"read-only should reject action.stop with 403 read_only: {st} {ro}")
+        st, _, ro = sec_http("POST", "/v1/tools/call", {"name": "action.build_batch", "args": {"blocks": [row]}})
+        if st != 403 or ro.get("error", {}).get("code") != "read_only":
+            fail(f"read-only should reject action.build_batch: {st} {ro}")
         st, _, ro_admin = sec_http("POST", "/v1/tools/call", {"name": "game.set_rules", "args": {"waveSpacing": 1}})
         if st != 403 or ro_admin.get("error", {}).get("code") != "read_only":
             fail(f"read-only should reject admin tool: {st} {ro_admin}")

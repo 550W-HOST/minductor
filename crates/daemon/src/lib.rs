@@ -792,6 +792,23 @@ fn spec(
     }
 }
 
+fn layout_blocks() -> Value {
+    json!({
+        "type": "array", "minItems": 1, "maxItems": 256,
+        "description": "Up to 256 non-overlapping blocks after expansion. Entry i repeats at (x+i*dx, y+i*dy), i=0..count-1.",
+        "items": schema_object(json!({
+            "block": prop("string", "Block name"),
+            "x": prop("integer", "Anchor tile x"),
+            "y": prop("integer", "Anchor tile y"),
+            "rotation": {"type":"integer", "minimum":0, "maximum":3, "default":0},
+            "config": {"type":["string","integer","boolean","null"], "description":"Same scalar config as action.build"},
+            "count": {"type":"integer", "minimum":1, "maximum":256, "default":1},
+            "dx": {"type":"integer", "default":0},
+            "dy": {"type":"integer", "default":0}
+        }), vec!["block", "x", "y"])
+    })
+}
+
 fn build_registry() -> Vec<ToolSpec> {
     let map_center_props = json!({
         "x": prop("integer", "Left tile x of viewport (defaults to center on assistant/core)"),
@@ -987,6 +1004,19 @@ fn build_registry() -> Vec<ToolSpec> {
                 vec!["block", "x", "y"],
             ),
             vec![json!({"block": "conveyor", "x": 112, "y": 73, "rotation": 1})],
+        ),
+        spec(
+            "action.build_batch", "action", "Queue a layout in one build operation",
+            "Use world tile coordinates. All entries must be in build range and pass preflight before any are queued. Track one opId with action.get; cancellation does not undo completed blocks.",
+            "write",
+            schema_object(
+                json!({
+                    "blocks": layout_blocks(),
+                    "timeoutTicks": {"type":"integer", "minimum":0, "maximum":14400, "default":2400}
+                }),
+                vec!["blocks"],
+            ),
+            vec![json!({"blocks":[{"block":"conveyor","x":112,"y":73,"count":4,"dx":1}]})],
         ),
         spec(
             "action.deconstruct", "action", "Queue a deconstruct order",
@@ -1537,6 +1567,22 @@ fn build_registry() -> Vec<ToolSpec> {
                 vec!["base64"],
             ),
             vec![json!({"base64": "<msch base64>", "includeTiles": true})],
+        ),
+        spec(
+            "schematic.create", "schematic", "Encode a new layout as a base64 .msch",
+            "Use zero-based local tile coordinates within w by h. Returns base64 and metadata without building, saving a file or checking terrain.",
+            "read",
+            schema_object(
+                json!({
+                    "blocks": layout_blocks(),
+                    "w": {"type":"integer", "minimum":1, "maximum":128},
+                    "h": {"type":"integer", "minimum":1, "maximum":128},
+                    "name": prop("string", "Optional schematic name tag"),
+                    "description": prop("string", "Optional description tag")
+                }),
+                vec!["blocks", "w", "h"],
+            ),
+            vec![json!({"w":4,"h":1,"blocks":[{"block":"conveyor","x":0,"y":0,"count":4,"dx":1}]})],
         ),
         spec(
             "schematic.export", "schematic", "Export area as a schematic",
@@ -2761,6 +2807,22 @@ async fn dispatch(
                 op,
             ))
         }
+        "action.build_batch" => {
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("build_batch"));
+            copy_arg(args, &mut body, "blocks", &[]);
+            copy_arg(args, &mut body, "timeoutTicks", &["timeout_ticks"]);
+            let op = get_mod().await?.action(&Value::Object(body)).await?;
+            let op_id = op.get("opId").and_then(Value::as_str).unwrap_or("?");
+            let count = op
+                .pointer("/data/tileCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Queued {count} blocks as {op_id}"),
+                op,
+            ))
+        }
         "action.deconstruct" => {
             let x = req_i64(args, "x")?;
             let y = req_i64(args, "y")?;
@@ -3609,6 +3671,14 @@ async fn dispatch(
                     )
                 },
                 diff,
+            ))
+        }
+        "schematic.create" => {
+            let data = get_mod().await?.schematic_create(args).await?;
+            let count = data.get("tileCount").and_then(Value::as_u64).unwrap_or(0);
+            Ok(ToolResult::new(
+                format!("Created schematic with {count} blocks"),
+                data,
             ))
         }
         "schematic.export" => {

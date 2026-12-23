@@ -4,6 +4,12 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 
 ## [Unreleased]
 
+### Added
+- `action.build_batch` queues up to 256 blocks from one layout with a single operation ID. `schematic.create` encodes the same layout format as a base64 blueprint without construction. Both support repeated rows with `count`, `dx` and `dy`.
+
+### Changed
+- Batch and schematic progress tracking shares one queue index per tick. Cancellation, timeout and dropped plans remove only the remaining orders belonging to the affected operation.
+
 ### Fixed
 - **Assistant respawn/log storm in survival maps**: vanilla `mega` has `useUnitCap=true`; in maps/rules where the team unit cap rejects it, `PayloadUnit.add()` immediately triggered `unitCapDeath`, so `ensureAssistant()` respawned a mega every tick and flooded `server.log` (`assistant spawned` / `unit.destroy` pairs). Spawning now temporarily marks the unit `spawnedByCore=true` during `add()` (skipping the cap-death branch), immediately restores `spawnedByCore=false` (avoiding `PayloadUnit.update()` auto-despawn), keeps `ignoreUnitCap` during add, treats invalid/non-added assistants as failures, and applies exponential spawn backoff with throttled warnings instead of per-tick spawn/log loops. E2E + mount smoke pass.
 - **Vanilla client crash joining modded server**: the assistant previously spawned a custom hidden `minductor-alpha` unit type (`PayloadUnit` entity); unmodded vanilla clients (crash report `Mods: none (vanilla)`) received the unknown unit type id as null and crashed in `PayloadUnit.clipSize` during `EntityGroup.draw`. The assistant now uses the vanilla `mega` unit type (native `PayloadUnit`, payload capacity 256, pickupUnits=true, allowedInPayloads=true), which vanilla clients already know and can render; legacy `minductor-alpha` is only registered for old-save type-id compatibility and stale legacy assistant units are removed on world load. E2E asserts assistant type is `mega`; full 30-check integration + mount smoke pass.

@@ -77,6 +77,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -130,6 +131,8 @@ public final class GameBridge {
 
     private final Map<String, Op> ops = Collections.synchronizedMap(new LinkedHashMap<>());
     private final AtomicLong opSeq = new AtomicLong();
+    // Scratch index shared by layout operations on the same game tick.
+    private final Set<BuildPlan> pendingBuilds = Collections.newSetFromMap(new IdentityHashMap<>());
 
     private volatile boolean httpRunning = false;
     private Path discoveryFile;
@@ -441,7 +444,7 @@ public final class GameBridge {
             restorePossessedTargetController();
             possessing = false;
             cancelOps(new String[]{"move_to", "attack", "follow", "mine", "build", "deconstruct",
-                    "repair", "schematic_place"}, "assistant_lost", "Possessed unit was lost");
+                    "repair", "schematic_place", "build_batch"}, "assistant_lost", "Possessed unit was lost");
             if (restoreHomeAssistant()) return;
         }
         long nowTick = (long) Vars.state.tick;
@@ -858,7 +861,7 @@ public final class GameBridge {
 
     public Jval capabilitiesJson() {
         Jval actions = Jval.newArray();
-        for (String kind : new String[]{"move_to", "stop", "mine", "build", "deconstruct",
+        for (String kind : new String[]{"move_to", "stop", "mine", "build", "build_batch", "deconstruct",
                 "pause", "resume", "start_wave", "attack", "follow", "configure",
                 "withdraw", "deposit", "command_units", "set_stance", "respawn",
                 "schematic_place", "repair", "research", "set_factory_plan",
@@ -878,7 +881,7 @@ public final class GameBridge {
                 "/v1/tile", "/v1/area", "/v1/content", "/v1/units", "/v1/buildings",
                 "/v1/actions", "/v1/events", "/v1/stream", "/v1/logic/processors",
                 "/v1/logic/validate", "/v1/logic/memories", "/v1/schematics/info",
-                "/v1/schematics/export", "/v1/tech", "/v1/waves", "/v1/rules", "/v1/frame",
+                "/v1/schematics/create", "/v1/schematics/export", "/v1/tech", "/v1/waves", "/v1/rules", "/v1/frame",
                 "/v1/config/schema"}) {
             endpoints.add(endpoint);
         }
@@ -1492,20 +1495,46 @@ public final class GameBridge {
             if (stiles.size == 0) {
                 throw new ApiException(422, "no_buildings", "No buildings found inside the export area");
             }
-            StringMap tags = new StringMap();
-            if (name != null && !name.isEmpty()) tags.put("name", name);
-            if (description != null && !description.isEmpty()) tags.put("description", description);
-            Schematic schematic = new Schematic(stiles, tags, w, h);
-            String base64;
-            try {
-                Schematics writer = Vars.schematics != null ? Vars.schematics : new Schematics();
-                base64 = writer.writeBase64(schematic);
-            } catch (Throwable error) {
-                throw new ApiException(500, "export_failed",
-                        "Failed to encode schematic: " + error.getClass().getSimpleName() + ": " + error.getMessage());
-            }
-            return schematicJson(schematic, true).put("base64", base64);
+            return encodeSchematic(stiles, w, h, name, description, true);
         });
+    }
+
+    public Jval schematicCreate(Jval request) throws ApiException {
+        return call(() -> {
+            int w = BuildLayout.integer(request, "w"), h = BuildLayout.integer(request, "h");
+            if (w < 1 || h < 1 || w > 128 || h > 128) {
+                throw new ApiException(400, "bad_request", "Expected schematic dimensions 1..128");
+            }
+            BuildLayout layout = new BuildLayout(request, w, h);
+            // The schematic reader uses signed bytes for block dictionary indices.
+            Set<Block> types = new HashSet<>();
+            Seq<Schematic.Stile> stiles = new Seq<>();
+            for (BuildPlan plan : layout.plans) {
+                if (types.add(plan.block) && types.size() > 128) {
+                    throw new ApiException(422, "too_many_types", "At most 128 distinct block types");
+                }
+                stiles.add(new Schematic.Stile(plan.block, plan.x, plan.y, plan.config, (byte) plan.rotation));
+            }
+            return encodeSchematic(stiles, w, h, request.getString("name", ""),
+                    request.getString("description", ""), false);
+        });
+    }
+
+    private Jval encodeSchematic(Seq<Schematic.Stile> stiles, int w, int h, String name,
+                                 String description, boolean includeTiles) throws ApiException {
+        StringMap tags = new StringMap();
+        if (name != null && !name.isEmpty()) tags.put("name", name);
+        if (description != null && !description.isEmpty()) tags.put("description", description);
+        Schematic schematic = new Schematic(stiles, tags, w, h);
+        String base64;
+        try {
+            Schematics writer = Vars.schematics != null ? Vars.schematics : new Schematics();
+            base64 = writer.writeBase64(schematic);
+        } catch (Throwable error) {
+            throw new ApiException(500, "export_failed",
+                    "Failed to encode schematic: " + error.getClass().getSimpleName() + ": " + error.getMessage());
+        }
+        return schematicJson(schematic, includeTiles).put("base64", base64);
     }
 
     private Jval createSchematicPlace(Jval request) throws Exception {
@@ -1556,80 +1585,85 @@ public final class GameBridge {
         if (plans == null || plans.size == 0) {
             throw new ApiException(422, "empty_schematic", "Schematic contains no placeable blocks");
         }
-        Jval targets = Jval.newArray();
         for (BuildPlan plan : plans) {
-            if (plan == null || plan.block == null) continue;
             if (!inBounds(plan.x, plan.y)) {
                 throw new ApiException(400, "out_of_bounds", "Schematic block is outside the map at " + plan.x + "," + plan.y);
             }
-            targets.add(Jval.newObject()
-                    .put("x", plan.x).put("y", plan.y)
-                    .put("block", plan.block.name)
-                    .put("rotation", plan.rotation & 3));
         }
-        if (targets.asArray().size == 0) {
-            throw new ApiException(422, "empty_schematic", "Schematic contains no placeable blocks");
-        }
-        assistant.updateBuilding(true);
-        for (BuildPlan plan : plans) {
-            if (plan != null && plan.block != null) assistant.addBuild(plan);
-        }
-        Op op = newOp("schematic_place", request);
-        op.targets = targets;
-        int timeoutTicks = request.has("timeoutTicks")
-                ? Math.max(0, Math.min(14400, request.getInt("timeoutTicks", 2400))) : 2400;
-        op.timeoutTick = timeoutTicks > 0 ? currentTick() + timeoutTicks : 0;
-        op.data = Jval.newObject()
+        int timeout = Math.max(0, Math.min(14400, request.getInt("timeoutTicks", 2400)));
+        return queuePlans("schematic_place", request, plans, timeout, Jval.newObject()
                 .put("x", x).put("y", y)
                 .put("width", schematic.width).put("height", schematic.height)
-                .put("tileCount", targets.asArray().size)
-                .put("queued", true).put("built", false)
-                .put("name", safeName(schematic));
+                .put("name", safeName(schematic)));
+    }
+
+    private Jval createBuildBatch(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        int timeout = BuildLayout.optional(request, "timeoutTicks", 2400);
+        if (timeout < 0 || timeout > 14400) {
+            throw new ApiException(400, "bad_request", "Expected timeoutTicks in 0..14400");
+        }
+        BuildLayout layout = new BuildLayout(request, Vars.world.width(), Vars.world.height());
+        for (BuildPlan queued : assistant.plans()) layout.checkQueued(queued);
+        Team team = assistant.team;
+        ItemSeq cost = new ItemSeq();
+        for (BuildPlan plan : layout.plans) {
+            validateBuild(plan.block, plan.x, plan.y, plan.rotation);
+            for (ItemStack stack : plan.block.requirements) {
+                cost.add(stack.item, Math.round(stack.amount * Vars.state.rules.buildCostMultiplier));
+            }
+        }
+        CoreBuild core = teamCore(team);
+        if (!Vars.state.rules.infiniteResources && !team.rules().infiniteResources && cost.total > 0
+                && (core == null || core.items == null || !core.items.has(cost))) {
+            throw new ApiException(422, "insufficient_resources", "Not enough core resources for the entire batch");
+        }
+        return queuePlans("build_batch", request, layout.plans, timeout, Jval.newObject());
+    }
+
+    private Jval queuePlans(String kind, Jval request, Seq<BuildPlan> plans, int timeout, Jval data) {
+        assistant.updateBuilding(true);
+        for (BuildPlan plan : plans) assistant.addBuild(plan);
+        Op op = newOp(kind, request);
+        op.builder = assistant;
+        op.buildPlans = plans;
+        op.timeoutTick = timeout > 0 ? currentTick() + timeout : 0;
+        op.data = data.put("tileCount", plans.size).put("queued", true).put("built", false);
         return op.toJson();
     }
 
-    private void updateSchematicPlace(Op op, long tick) {
-        if (op.targets == null) return;
-        boolean remaining = false;
-        boolean dropped = false;
-        for (Jval target : op.targets.asArray()) {
-            int x = target.getInt("x", 0);
-            int y = target.getInt("y", 0);
-            String blockName = target.getString("block", "");
-            if (!inBounds(x, y)) continue;
-            Tile tile = Vars.world.tile(x, y);
-            if (tile != null && tile.build != null
-                    && tile.build.block != null && blockName.equals(tile.build.block.name)) {
-                continue;
-            }
-            remaining = true;
-            BuildPlan plan = null;
-            if (assistant != null) {
-                for (BuildPlan candidate : assistant.plans()) {
-                    if (candidate.x == x && candidate.y == y && candidate.block != null
-                            && blockName.equals(candidate.block.name)) {
-                        plan = candidate;
-                        break;
-                    }
-                }
-            }
-            if (plan == null) {
-                dropped = true;
-                break;
+    private void removePendingPlans(Op op) {
+        if (op.builder == null || op.buildPlans == null) return;
+        // A newer order at the same coordinate belongs to a different operation.
+        for (BuildPlan plan : op.buildPlans) op.builder.plans().remove(plan, true);
+    }
+
+    private void updateBuildPlans(Op op, long tick) {
+        boolean batch = "build_batch".equals(op.kind);
+        int complete = 0;
+        for (BuildPlan plan : op.buildPlans) {
+            Tile tile = Vars.world.tile(plan.x, plan.y);
+            if (tile != null && tile.build != null && tile.build.block == plan.block
+                    && tile.build.team == op.builder.team && tile.build.tile == tile
+                    && (!plan.block.rotate || tile.build.rotation == plan.rotation)) {
+                complete++;
+            } else if (op.builder != assistant || !pendingBuilds.contains(plan)) {
+                removePendingPlans(op);
+                finishOp(op, "failed", batch ? "build_dropped" : "schematic_dropped",
+                        "Dropped build plan at " + plan.x + "," + plan.y, op.data);
+                return;
             }
         }
-        if (!remaining) {
-            finishOp(op, "done", null, null, Jval.newObject()
-                    .put("x", op.data == null ? 0 : op.data.getInt("x", 0))
-                    .put("y", op.data == null ? 0 : op.data.getInt("y", 0))
-                    .put("built", true)
-                    .put("tileCount", op.targets.asArray().size));
-        } else if (dropped) {
-            finishOp(op, "failed", "schematic_dropped", "One or more schematic build plans were dropped", op.data);
+        if (complete == op.buildPlans.size) {
+            Jval result = Jval.newObject().put("tileCount", complete).put("built", true);
+            if (!batch) result.put("x", op.data.getInt("x", 0)).put("y", op.data.getInt("y", 0));
+            finishOp(op, "done", null, null, result);
         } else if (op.timeoutTick > 0 && tick >= op.timeoutTick) {
-            finishOp(op, "failed", "timeout", "Schematic placement did not finish in time", op.data);
+            removePendingPlans(op);
+            finishOp(op, "failed", "timeout", "Construction did not finish in time", op.data);
         } else {
-            emitProgress(op, 0.5f);
+            emitProgress(op, (float) complete / op.buildPlans.size);
         }
     }
 
@@ -2339,6 +2373,8 @@ public final class GameBridge {
         volatile int buildX;
         volatile int buildY;
         volatile Jval targets;
+        Seq<BuildPlan> buildPlans;
+        Unit builder;
         // mine
         volatile Tile mineTile;
         volatile Item mineItem;
@@ -2460,6 +2496,8 @@ public final class GameBridge {
                 return createStop();
             case "build":
                 return createBuild(request);
+            case "build_batch":
+                return createBuildBatch(request);
             case "deconstruct":
                 return createDeconstruct(request);
             case "mine":
@@ -3019,7 +3057,7 @@ public final class GameBridge {
         assistant = null;
         controller = null;
         if (old != null && old.isValid()) old.remove();
-        cancelOps(new String[]{"move_to", "follow", "attack", "mine", "repair"}, "assistant_respawned",
+        cancelOps(new String[]{"move_to", "follow", "attack", "mine", "repair", "build_batch", "schematic_place"}, "assistant_respawned",
                 "Assistant respawned");
         Unit next = spawnAssistantAt(core);
         if (next == null) throw new ApiException(500, "respawn_failed", "Failed to spawn assistant");
@@ -3209,7 +3247,7 @@ public final class GameBridge {
                             + (target.type == null ? "unknown" : target.type.name));
         }
         cancelOps(new String[]{"move_to", "attack", "follow", "mine", "build", "deconstruct",
-                "repair", "schematic_place"}, "possessed", "Assistant possessed another unit");
+                "repair", "schematic_place", "build_batch"}, "possessed", "Assistant possessed another unit");
         if (controller != null) controller.stop();
         if (assistant != null) {
             assistant.mineTile(null);
@@ -3251,7 +3289,7 @@ public final class GameBridge {
             throw new ApiException(409, "not_possessing", "Assistant is not currently possessing a unit");
         }
         cancelOps(new String[]{"move_to", "attack", "follow", "mine", "build", "deconstruct",
-                "repair", "schematic_place"}, "released", "Possessed unit was released");
+                "repair", "schematic_place", "build_batch"}, "released", "Possessed unit was released");
         Unit target = assistant;
         if (controller != null) controller.stop();
         int targetId = target == null ? -1 : target.id;
@@ -4629,17 +4667,7 @@ public final class GameBridge {
         // If the guard loop somehow ends with no active target, finish next tick.
     }
 
-    private Jval createBuild(Jval request) throws ApiException {
-        requireGame();
-        requireAssistant();
-        String blockName = string(request, "block");
-        int x = integer(request, "x");
-        int y = integer(request, "y");
-        int rotation = request.has("rotation") ? request.getInt("rotation", 0) : 0;
-        rotation = ((rotation % 4) + 4) % 4;
-        if (!inBounds(x, y)) throw new ApiException(400, "out_of_bounds", "Tile is outside the map");
-        Block block = Vars.content.block(blockName);
-        if (block == null) throw new ApiException(404, "block_not_found", "Unknown block: " + blockName);
+    private void validateBuild(Block block, int x, int y, int rotation) throws ApiException {
         Team team = assistant.team;
         if (!Build.validPlace(block, team, x, y, rotation)) {
             throw new ApiException(422, "invalid_placement", "Build.validPlace returned false at " + x + "," + y);
@@ -4653,8 +4681,23 @@ public final class GameBridge {
             throw new ApiException(422, "cannot_build", "Assistant unit cannot build");
         }
         if (Vars.state.isCampaign() && !block.unlockedNowHost()) {
-            throw new ApiException(422, "block_locked", "Block is not unlocked in this campaign: " + blockName);
+            throw new ApiException(422, "block_locked", "Block is not unlocked in this campaign: " + block.name);
         }
+    }
+
+    private Jval createBuild(Jval request) throws ApiException {
+        requireGame();
+        requireAssistant();
+        String blockName = string(request, "block");
+        int x = integer(request, "x");
+        int y = integer(request, "y");
+        int rotation = request.has("rotation") ? request.getInt("rotation", 0) : 0;
+        rotation = ((rotation % 4) + 4) % 4;
+        if (!inBounds(x, y)) throw new ApiException(400, "out_of_bounds", "Tile is outside the map");
+        Block block = Vars.content.block(blockName);
+        if (block == null) throw new ApiException(404, "block_not_found", "Unknown block: " + blockName);
+        validateBuild(block, x, y, rotation);
+        Team team = assistant.team;
         boolean infinite = Vars.state.rules.infiniteResources || team.rules().infiniteResources;
         CoreBuild core = teamCore(team);
         if (!infinite && block.requirements != null && block.requirements.length > 0) {
@@ -4687,7 +4730,7 @@ public final class GameBridge {
         return op.toJson();
     }
 
-    private Object resolveConfig(Jval value) {
+    static Object resolveConfig(Jval value) {
         if (value == null || value.isNull()) return null;
         if (value.isString()) {
             String name = value.asString();
@@ -4769,6 +4812,7 @@ public final class GameBridge {
 
     private void updateOps() {
         long tick = currentTick();
+        boolean indexed = false;
         for (Op op : snapshotOps()) {
             if (!isActive(op)) continue;
             try {
@@ -4795,7 +4839,12 @@ public final class GameBridge {
                         updateFollow(op, tick);
                         break;
                     case "schematic_place":
-                        updateSchematicPlace(op, tick);
+                    case "build_batch":
+                        if (!indexed && assistant != null) {
+                            for (BuildPlan plan : assistant.plans()) pendingBuilds.add(plan);
+                            indexed = true;
+                        }
+                        updateBuildPlans(op, tick);
                         break;
                     case "repair":
                         updateRepair(op, tick);
@@ -4814,9 +4863,11 @@ public final class GameBridge {
                 }
             } catch (Throwable error) {
                 Log.err("[minductor] op update failed: " + op.id, error);
+                removePendingPlans(op);
                 finishOp(op, "failed", "internal_error", String.valueOf(error.getMessage()), op.data);
             }
         }
+        if (indexed) pendingBuilds.clear();
     }
 
     private void updateMove(Op op, long tick) {
@@ -5056,6 +5107,10 @@ public final class GameBridge {
                     assistant.mineTimer(0f);
                 }
                 break;
+            case "build_batch":
+            case "schematic_place":
+                removePendingPlans(op);
+                break;
             case "build":
                 if (assistant != null) assistant.removeBuild(op.buildX, op.buildY, false);
                 break;
@@ -5073,6 +5128,8 @@ public final class GameBridge {
     }
 
     private void finishOp(Op op, String status, String code, String message, Jval data) {
+        op.buildPlans = null;
+        op.builder = null;
         op.status = status;
         op.updatedAt = System.currentTimeMillis();
         if ("done".equals(status)) op.progress = 1f;

@@ -390,6 +390,9 @@ impl ModClient {
         )
         .await
     }
+    pub async fn schematic_create(&self, layout: &Value) -> Result<Value, ClientError> {
+        self.post("/v1/schematics/create", Some(layout)).await
+    }
     pub async fn schematic_export(
         &self,
         x: i32,
