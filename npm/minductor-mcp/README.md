@@ -1,8 +1,9 @@
 # @puqing-works/minductor-mcp
 
 MCP server for **Minductor**, the Mindustry agent control plane. This package
-bundles the `minductor-mcp` MCP server plus its sibling `minductord` daemon and
-`minductor-mod.jar` for your platform via optional native packages:
+bundles the `minductor-mcp` MCP server, its sibling `minductord` daemon, the
+`minductor` CLI/TUI, and `minductor-mod.jar` for your platform via optional
+native packages:
 
 | Platform | Optional package |
 | --- | --- |
@@ -30,7 +31,10 @@ Or install globally:
 ```bash
 npm install -g @puqing-works/minductor-mcp
 minductor-mcp --profile builder --mode hybrid
-```
+# CLI / TUI are installed too
+minductor status
+minductor tui
+
 
 Useful flags:
 
@@ -62,7 +66,16 @@ server with `MINDUCTOR_ENABLE_DEBUG=1` if debug actions are needed.
 Note: the npm package ships the external agent control plane; the Mindustry
 game/server still requires Java 17 and its own server jar.
 
+## Docker sandbox
+
+From a repository checkout, `docker compose up -d --build` starts a headless
+Mindustry v160.9 sandbox with the mod installed and discovery written to the
+host's `~/.local/state/minductor/bridge.json` (game port `6567`, bridge port
+`47600`).
+
 ## License
 
-License not yet declared; see the repository
-(https://github.com/550W-HOST/minductor) for status before redistributing.
+- Rust binaries and Node launchers in this package: **MIT** (`LICENSE-MIT`).
+- Bundled `share/minductor-mod.jar`: **GPL-3.0** (`share/LICENSE-GPL-3.0`),
+  source at https://github.com/550W-HOST/minductor (`mod/`).
+- See `THIRD_PARTY_NOTICES.md` and the main package `LICENSE` for details.

@@ -1,0 +1,15 @@
+Minductor uses a split license to keep the Mindustry mod compatible with GPL-3.0
+while allowing the standalone Rust tools to be reused under permissive terms:
+
+- mod/ (Mindustry Java mod, including mod/src/, mod/mod.json, mod/build.sh):
+  GNU General Public License v3.0 (see LICENSE-GPL-3.0 and mod/LICENSE).
+  It links against and reflects into Mindustry, which is GPL-3.0.
+
+- crates/, npm/, docs/, scripts/ and other standalone tooling/integration code:
+  MIT License (see LICENSE-MIT). These components run as separate processes and
+  communicate with the mod over the documented loopback HTTP/JSON protocol.
+
+- Binary npm packages bundle minductor-mod.jar; redistributors must also comply
+  with GPL-3.0 (source availability, license text included in share/ and
+  LICENSE-GPL-3.0 in the main npm package). Source repository:
+  https://github.com/550W-HOST/minductor

@@ -18,6 +18,13 @@ pub fn runtime_dir() -> PathBuf {
             return PathBuf::from(dir).join("minductor");
         }
     }
+    state_dir()
+}
+
+/// Persistent state directory (`$XDG_STATE_HOME/minductor`, else
+/// `~/.local/state/minductor`) used as fallback when a runtime discovery file
+/// does not exist yet (for example, a discovery file written by a Docker sandbox).
+pub fn state_dir() -> PathBuf {
     if let Ok(dir) = env::var("XDG_STATE_HOME") {
         if !dir.is_empty() {
             return PathBuf::from(dir).join("minductor");
@@ -30,18 +37,29 @@ pub fn runtime_dir() -> PathBuf {
         .join("minductor")
 }
 
-pub fn default_bridge_discovery() -> PathBuf {
-    match env::var("MINDUCTOR_DISCOVERY") {
-        Ok(path) if !path.is_empty() => PathBuf::from(path),
-        _ => runtime_dir().join("bridge.json"),
+fn resolve_discovery(env_key: &str, filename: &str) -> PathBuf {
+    if let Ok(path) = env::var(env_key) {
+        if !path.is_empty() {
+            return PathBuf::from(path);
+        }
     }
+    let primary = runtime_dir().join(filename);
+    if primary.exists() {
+        return primary;
+    }
+    let state = state_dir().join(filename);
+    if state.exists() {
+        return state;
+    }
+    primary
+}
+
+pub fn default_bridge_discovery() -> PathBuf {
+    resolve_discovery("MINDUCTOR_DISCOVERY", "bridge.json")
 }
 
 pub fn default_daemon_discovery() -> PathBuf {
-    match env::var("MINDUCTOR_DAEMON_DISCOVERY") {
-        Ok(path) if !path.is_empty() => PathBuf::from(path),
-        _ => runtime_dir().join("daemon.json"),
-    }
+    resolve_discovery("MINDUCTOR_DAEMON_DISCOVERY", "daemon.json")
 }
 
 pub fn daemon_log_path() -> PathBuf {

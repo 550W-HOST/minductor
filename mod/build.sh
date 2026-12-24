@@ -21,5 +21,7 @@ mkdir -p "$CLASSES"
 find "$MOD_DIR/src" -name '*.java' -print0 | xargs -0 \
   "$JDK_HOME/bin/javac" --release 17 -Xlint:deprecation -cp "$SERVER_JAR" -d "$CLASSES"
 cp "$MOD_DIR/mod.json" "$CLASSES/mod.json"
+mkdir -p "$CLASSES/META-INF"
+cp "$MOD_DIR/LICENSE" "$CLASSES/META-INF/LICENSE"
 "$JDK_HOME/bin/jar" --create --file "$OUT/minductor-mod.jar" -C "$CLASSES" .
 echo "built $OUT/minductor-mod.jar"

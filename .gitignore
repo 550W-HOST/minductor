@@ -8,3 +8,4 @@ mod/build/
 refs/
 
 .omp/
+.minductor-sandbox/

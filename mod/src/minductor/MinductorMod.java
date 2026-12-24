@@ -30,10 +30,11 @@ public class MinductorMod extends Mod {
 
         boolean mountGamePort = "1".equals(env("MINDUCTOR_MOUNT_GAME_PORT", "0"));
         String host = env("MINDUCTOR_BIND", "127.0.0.1");
+        String advertiseHost = env("MINDUCTOR_ADVERTISE_HOST", host);
         int port = parseInt(env("MINDUCTOR_PORT", "47600"), 47600);
         if (mountGamePort) {
             try {
-                startMounted();
+                startMounted(advertiseHost);
                 Runtime.getRuntime().addShutdownHook(new Thread(bridge::shutdown, "minductor-shutdown"));
                 Log.info("[minductor] mod ready (v" + GameBridge.MOD_VERSION + "), session="
                         + bridge.sessionId() + " (HTTP mounted on game port)");
@@ -44,7 +45,7 @@ public class MinductorMod extends Mod {
         }
         try {
             server = new BridgeServer(bridge, host, port);
-            server.start();
+            server.start(true, advertiseHost);
             bridge.setHttpCall(server::stop);
             Runtime.getRuntime().addShutdownHook(new Thread(bridge::shutdown, "minductor-shutdown"));
             Log.info("[minductor] mod ready (v" + GameBridge.MOD_VERSION + "), session=" + bridge.sessionId());
@@ -53,8 +54,7 @@ public class MinductorMod extends Mod {
         }
     }
 
-    private void startMounted() throws Exception {
-        String advertiseHost = env("MINDUCTOR_BIND", "127.0.0.1");
+    private void startMounted(String advertiseHost) throws Exception {
         BridgeServer mounted = new BridgeServer(bridge, "127.0.0.1", 0);
         mounted.start(false);
         int httpPort = mounted.port();

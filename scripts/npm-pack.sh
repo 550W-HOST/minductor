@@ -20,7 +20,7 @@ case "$HOST" in
 esac
 
 log "building release binaries for $HOST"
-cargo build --release --manifest-path "$REPO_DIR/Cargo.toml" -p minductor-mcp -p minductor-daemon
+cargo build --release --manifest-path "$REPO_DIR/Cargo.toml" -p minductor-mcp -p minductor-daemon -p minductor-cli
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"

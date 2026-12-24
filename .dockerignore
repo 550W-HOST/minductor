@@ -1,0 +1,9 @@
+.git
+.minductor
+.minductor-sandbox
+.omp
+target
+mod/build
+npm
+docs/assets
+*.tgz

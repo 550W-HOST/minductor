@@ -5,6 +5,7 @@ All notable changes to Minductor are documented here. The project is pre-1.0; AP
 ## [Unreleased]
 
 ### Added
+- **Documentation & distribution refresh (160.9.4)**: user-facing README rewritten around Docker quickstart and split into `README.md` / `README.zh-CN.md` + `docs/REMOTE.md`, `docs/TOOLS.md`, `docs/FAQ.md`, `docs/assets/`; npm package adds bundled `minductor` CLI/TUI launcher; split licensing (`mod/` GPL-3.0, `crates/`+`npm/` MIT) with LICENSE, LICENSE-MIT, LICENSE-GPL-3.0, THIRD_PARTY_NOTICES and license files included in npm packages; Docker sandbox (`Dockerfile`, `docker-compose.yml`, `scripts/docker-entrypoint.sh`, `.dockerignore`) builds Mindustry v160.9 + mod, auto-hosts sandbox, exposes 6567/47600 and writes host-readable discovery; `MINDUCTOR_ADVERTISE_HOST` added for container/NAT discovery; client discovery falls back from `$XDG_RUNTIME_DIR/minductor` to `~/.local/state/minductor` when the runtime file is absent.
 - **npm release 160.9.3**: bundles upstream `action.build_batch` / `schematic.create` (67 tools, 32-check e2e) together with the assistant spawn-storm fix; published `@puqing-works/minductor-mcp@160.9.3` and all platform packages.
 - `action.build_batch` queues up to 256 blocks from one layout with a single operation ID. `schematic.create` encodes the same layout format as a base64 blueprint without construction. Both support repeated rows with `count`, `dx` and `dy`.
 

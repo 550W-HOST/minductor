@@ -1,0 +1,24 @@
+services:
+  mindustry-sandbox:
+    build:
+      context: .
+      args:
+        MINDUSTRY_VERSION: "160.9"
+        SERVER_JAR_SHA256: "426719062d280a3c5cef02a203ea37d708b829873ea8055877932e10a651839d"
+    image: minductor-sandbox:160.9
+    container_name: minductor-sandbox
+    ports:
+      - "127.0.0.1:47600:47600"
+      - "${MINDUCTOR_SANDBOX_GAME_PORT:-6567}:6567/tcp"
+      - "${MINDUCTOR_SANDBOX_GAME_PORT:-6567}:6567/udp"
+    environment:
+      MINDUCTOR_MAP: "${MINDUCTOR_SANDBOX_MAP:-fortress}"
+      MINDUCTOR_MODE: "${MINDUCTOR_SANDBOX_MODE:-sandbox}"
+      MINDUCTOR_ENABLE_DEBUG: "${MINDUCTOR_ENABLE_DEBUG:-0}"
+    volumes:
+      - "${MINDUCTOR_SANDBOX_STATE:-${HOME}/.local/state/minductor}:/state"
+      - mindustry-config:/server/config
+    restart: unless-stopped
+
+volumes:
+  mindustry-config:

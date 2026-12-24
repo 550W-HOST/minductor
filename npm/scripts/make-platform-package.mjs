@@ -56,7 +56,7 @@ fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(path.join(outDir, 'bin'), { recursive: true });
 fs.mkdirSync(path.join(outDir, 'share'), { recursive: true });
 
-for (const name of ['minductor-mcp', 'minductord']) {
+for (const name of ['minductor', 'minductor-mcp', 'minductord']) {
   const src = path.join(binDir, `${name}${suffix}`);
   if (!fs.existsSync(src)) {
     usage(`missing binary: ${src}`);
@@ -71,12 +71,18 @@ if (args['mod-jar']) {
 } else {
   console.warn('warning: --mod-jar omitted; --print-mod-jar will be unavailable');
 }
+const rootDir = path.join(SCRIPT_DIR, '..', '..');
+for (const name of ['LICENSE', 'LICENSE-MIT', 'LICENSE-GPL-3.0', 'THIRD_PARTY_NOTICES.md']) {
+  const src = path.join(rootDir, name);
+  if (fs.existsSync(src)) fs.copyFileSync(src, path.join(outDir, 'share', name));
+}
 
 const pkgName = `@puqing-works/minductor-mcp-${args.platform}`;
 const pkg = {
   name: pkgName,
   version,
-  description: `Native binaries (minductor-mcp, minductord${args['mod-jar'] ? ', minductor-mod.jar' : ''}) for ${args.platform}`,
+  description: `Native binaries (minductor, minductor-mcp, minductord${args['mod-jar'] ? ', minductor-mod.jar' : ''}) for ${args.platform}`,
+  license: mainPkg.license,
   repository: mainPkg.repository,
   homepage: mainPkg.homepage,
   bugs: mainPkg.bugs,

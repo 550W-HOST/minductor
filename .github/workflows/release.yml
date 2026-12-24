@@ -126,16 +126,17 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${{ matrix.zigbuild }}" == "true" ]]; then
-            PATH="$RUNNER_TEMP/zig:$PATH" cargo zigbuild --release --target "${{ matrix.target }}" -p minductor-mcp -p minductor-daemon
+            PATH="$RUNNER_TEMP/zig:$PATH" cargo zigbuild --release --target "${{ matrix.target }}" -p minductor-mcp -p minductor-daemon -p minductor-cli
           elif [[ "${{ matrix.cross }}" == "true" ]]; then
-            cross build --release --target "${{ matrix.target }}" -p minductor-mcp -p minductor-daemon
+            cross build --release --target "${{ matrix.target }}" -p minductor-mcp -p minductor-daemon -p minductor-cli
           else
-            cargo build --release --target "${{ matrix.target }}" -p minductor-mcp -p minductor-daemon
+            cargo build --release --target "${{ matrix.target }}" -p minductor-mcp -p minductor-daemon -p minductor-cli
           fi
           out="dist/${{ matrix.platform }}"
           mkdir -p "$out"
           exe=""
           if [[ "${{ matrix.platform }}" == win32-* ]]; then exe=".exe"; fi
+          cp "target/${{ matrix.target }}/release/minductor${exe}" "$out/minductor${exe}"
           cp "target/${{ matrix.target }}/release/minductor-mcp${exe}" "$out/minductor-mcp${exe}"
           cp "target/${{ matrix.target }}/release/minductord${exe}" "$out/minductord${exe}"
           ls -l "$out"

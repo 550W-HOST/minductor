@@ -25,7 +25,9 @@ npm install --prefix "$SMOKE_DIR" --no-audit --no-fund --loglevel=error --omit=o
 npm install --prefix "$SMOKE_DIR" --no-audit --no-fund --loglevel=error --omit=optional "$MAIN_TGZ"
 
 LAUNCHER="$SMOKE_DIR/node_modules/$MAIN_NAME/bin/minductor-mcp.js"
+CLI_LAUNCHER="$SMOKE_DIR/node_modules/$MAIN_NAME/bin/minductor.js"
 [[ -f "$LAUNCHER" ]] || { echo "[npm-smoke] launcher missing at $LAUNCHER" >&2; exit 1; }
+[[ -f "$CLI_LAUNCHER" ]] || { echo "[npm-smoke] CLI launcher missing at $CLI_LAUNCHER" >&2; exit 1; }
 
 log "launcher --help"
 HELP_OUT="$SMOKE_DIR/help.txt"
@@ -40,6 +42,11 @@ JAR_PATH="$(node "$LAUNCHER" --print-mod-jar)"
 log "launcher --print-platform"
 PLATFORM_OUT="$(node "$LAUNCHER" --print-platform)"
 [[ "$PLATFORM_OUT" == "$HOST" ]] || { echo "[npm-smoke] platform mismatch: $PLATFORM_OUT != $HOST" >&2; exit 1; }
+
+log "CLI launcher --help"
+node "$CLI_LAUNCHER" --help > "$SMOKE_DIR/cli-help.txt"
+grep -q -- 'tui' "$SMOKE_DIR/cli-help.txt"
+grep -q -- 'doctor' "$SMOKE_DIR/cli-help.txt"
 
 rm -rf "$SMOKE_DIR"
 log "smoke passed (help + bundled mod jar + platform resolution)"
