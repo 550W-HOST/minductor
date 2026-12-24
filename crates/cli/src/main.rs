@@ -443,18 +443,47 @@ async fn run(cli: Cli) -> Result<()> {
                     .with_context(|| format!("read {}", path.display()))?,
             )
             .with_context(|| format!("parse {}", path.display()))?;
-            let pid = disc.pid as i32;
+            let pid = disc.pid;
             if pid <= 1 {
                 return Err(anyhow!("invalid daemon pid {} in discovery", disc.pid));
             }
-            let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                println!("daemon: pid {pid} not signalled ({err}); removing stale discovery");
+            #[cfg(unix)]
+            let signalled = {
+                let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    println!("daemon: pid {pid} not signalled ({err}); removing stale discovery");
+                    false
+                } else {
+                    println!("daemon: sent SIGTERM to pid {pid}");
+                    true
+                }
+            };
+            #[cfg(windows)]
+            let signalled = {
+                let ok = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false);
+                if ok {
+                    println!("daemon: terminated pid {pid}");
+                } else {
+                    println!("daemon: pid {pid} not signalled; removing stale discovery");
+                }
+                ok
+            };
+            #[cfg(not(any(unix, windows)))]
+            let signalled = {
+                println!("daemon: pid {pid} cannot be signalled on this platform; removing stale discovery");
+                false
+            };
+            if !signalled {
                 let _ = std::fs::remove_file(&path);
                 return Ok(());
             }
-            println!("daemon: sent SIGTERM to pid {pid}");
             for _ in 0..20 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 if !path.exists() {
