@@ -40,6 +40,10 @@ integration:
 mount-smoke:
     ./scripts/mount-smoke.sh
 
+# Run the real headless simulation for blueprints/impact-reactor-selfstart.msch.
+blueprint-sim:
+    ./scripts/blueprint-selfstart.sh
+
 # Run the full CI gate locally (fmt, clippy, tests, isolated integration).
 ci:
     cargo fmt --all -- --check

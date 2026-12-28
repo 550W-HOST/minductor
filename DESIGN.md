@@ -244,7 +244,7 @@ allowed(tool) = profile_allows(category)
 | `entity.list_units` | entity | read | `{team?,limit?,offset?}` |
 | `entity.get_unit` | entity | read | `{id}` |
 | `entity.list_buildings` | entity | read | `{team?,limit?,offset?}` |
-| `entity.get_building` | entity | read | `{id}` → 含 rotation/dead/power/status/configurable/category 与工厂 `factory`（plan/plans/progress/queue） |
+| `entity.get_building` | entity | read | `{id}` → 含 rotation/dead/status/configurable/category、`power{status,links,stored,capacity,produced,needed,satisfaction}`、impact-reactor `warmup` 与工厂 `factory`（plan/plans/progress/queue） |
 | `entity.get_config_schema` | entity | read | `{buildingId?\|x,y?,block?}` → acceptedTypes/options/currentConfig |
 | `content.list` | content | read | `{type?,query?,limit?,offset?}` |
 | `content.get` | content | read | `{type,name}` |
@@ -287,7 +287,7 @@ allowed(tool) = profile_allows(category)
 | `logic.write_memory` | logic | write | `{id,index,value}` |
 | `schematic.info` | schematic | read | `{base64,includeTiles?}` |
 | `schematic.create` | schematic | read | `{w,h,blocks,name?,description?}` |
-| `schematic.export` | schematic | read | `{x,y,w,h,name?,description?}` |
+| `schematic.export` | schematic | read | `{x,y,w,h,name?,description?}` → 保留 rotation/config；按 schematicPriority 排序（电力节点最后）以在 instant 放置时恢复 Point2[] 连线 |
 | `schematic.rotate` | schematic | read | `{base64, rotation 0..3}` → 旋转后 base64 + info/tiles |
 | `schematic.diff` | schematic | read | `{a, b}` → added/missing/changed(block/rotation/config)+dimensions/counts |
 | `schematic.place` | schematic | write | `{base64,x,y,rotation?,instant?,timeoutTicks?}` |

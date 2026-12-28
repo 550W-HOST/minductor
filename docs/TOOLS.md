@@ -51,6 +51,10 @@ Encode the same layout format as a base64 `.msch` without touching the world:
 
 Dimensions are 1–128 tiles per axis, up to 128 distinct block types. Creation checks geometry only (not terrain/resources/unlocks) and returns base64 plus metadata for `schematic.info`, `schematic.rotate`, `schematic.diff` or `schematic.place`.
 
+`schematic.export` captures each building's rotation and config (scalar configs such as sorter/unloader items, and power-node `Point2[]` link presets). Exported tiles are ordered with higher `schematicPriority` first so power nodes are emitted last; instant `schematic.place` therefore resolves their link configs against the already-placed targets. `schematic.create` accepts scalar configs only — configure link arrays in-world and export when a blueprint needs preset power links.
+
+Building JSON returned by `world.query_area` / `entity.get_building` / `entity.list_buildings` includes `power: {status, links, stored, capacity, produced, needed, satisfaction}` for powered buildings and `warmup` (0–1) for impact reactors.
+
 ## Capability overview
 
 | Category | Tools |

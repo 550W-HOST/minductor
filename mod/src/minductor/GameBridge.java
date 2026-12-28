@@ -776,11 +776,27 @@ public final class GameBridge {
         }
         if (building.power != null) {
             try {
-                out.put("power", Jval.newObject()
+                Jval power = Jval.newObject()
                         .put("status", round2(building.power.status))
-                        .put("links", building.power.links == null ? 0 : building.power.links.size));
+                        .put("links", building.power.links == null ? 0 : building.power.links.size);
+                mindustry.world.blocks.power.PowerGraph graph = building.power.graph;
+                if (graph != null) {
+                    power.put("stored", round2(graph.getBatteryStored()))
+                            .put("capacity", round2(graph.getBatteryCapacity()))
+                            .put("produced", round2(graph.getLastPowerProduced()))
+                            .put("needed", round2(graph.getLastPowerNeeded()))
+                            .put("satisfaction", round2(graph.getSatisfaction()));
+                }
+                out.put("power", power);
             } catch (Throwable ignored) {
             }
+        }
+        try {
+            if (building instanceof mindustry.world.blocks.power.ImpactReactor.ImpactReactorBuild) {
+                out.put("warmup", round2(
+                        ((mindustry.world.blocks.power.ImpactReactor.ImpactReactorBuild) building).warmup()));
+            }
+        } catch (Throwable ignored) {
         }
         Jval items = itemsJson(building.items);
         if (items.asObject().size > 0) out.put("items", items);
@@ -1495,6 +1511,10 @@ public final class GameBridge {
             if (stiles.size == 0) {
                 throw new ApiException(422, "no_buildings", "No buildings found inside the export area");
             }
+            // Instant placement builds tiles in schematic order. Power nodes carry Point2[]
+            // link configs, so emit lower schematicPriority blocks (power nodes = -10) last
+            // to let their links resolve against already-placed targets.
+            stiles.sort((a, b) -> Integer.compare(b.block.schematicPriority, a.block.schematicPriority));
             return encodeSchematic(stiles, w, h, name, description, true);
         });
     }
